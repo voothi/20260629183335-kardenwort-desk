@@ -8527,3 +8527,163 @@ process.stdout.write(JSON.stringify({
     assert perf_out["edge2"] == {"1:0": True, "1:0:der": False}, perf_out
     assert perf_out["edge3"] == {}, perf_out
     assert perf_out["hasLazyCache"] is True and perf_out["noPerDeltaRescan"] is True, perf_out
+
+
+def test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and_render_flow_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8G (SEC-8F-2/4/5): ADS/DOS render TSV, cache/companion cap, and render containment."""
+    import stat
+    from types import SimpleNamespace
+    import kardenwort_desk as desk
+    import kardenwort_export_publication as ep
+
+    ws_root = tmp_path / "sec8f_ws"
+    res_dir = ws_root / "results"
+    fav_dir = ws_root / "favorites"
+    res_dir.mkdir(parents=True)
+    fav_dir.mkdir(parents=True)
+
+    tsv_body = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tSentenceDestination\t"
+        "WordSource\tWordSourceInflectedForm\tWordDestination\tDeskSelected\n"
+        "0\t1\tCat.\tKot.\tCat\tCat\tkot\t0\n"
+    )
+    legit_tsv = res_dir / "20261227000001-cat.en.tsv"
+    legit_tsv.write_text(tsv_body, encoding="utf-8")
+    outside_tsv = ws_root / "1-x.en.tsv"
+    outside_tsv.write_text(tsv_body.replace("Cat", "Secret"), encoding="utf-8")
+    (res_dir / "a-sub").mkdir()
+
+    rp = {
+        "results_dir": str(res_dir),
+        "generated_results_dir": str(res_dir),
+        "favorites_dir": str(fav_dir),
+        "kardenwort_workspace": str(ws_root),
+        "anki_mapping_file": str(ROOT_DIR / "anki-mapping.ini"),
+        "storage_backend": "tsv",
+    }
+
+    # 1. SEC-8F-2: Reject NTFS ADS, DOS colon/space-before-dot, control chars, & mixed double-sep with 0 lstat calls
+    lstat_calls = []
+    lstat_overrides: dict[str, Any] = {}
+    orig_lstat = ep._lstat_or_missing
+
+    def _spy_lstat(path_arg: Path, *, label: str):
+        norm_key = os.path.normcase(os.path.abspath(str(path_arg)))
+        lstat_calls.append(str(path_arg))
+        if norm_key in lstat_overrides:
+            return lstat_overrides[norm_key]
+        return orig_lstat(path_arg, label=label)
+
+    monkeypatch.setattr(ep, "_lstat_or_missing", _spy_lstat)
+    for bad_render_tsv in (
+        "20261227000001-cat.en.tsv::$DATA",
+        "20261227000001-cat.en.tsv:Zone.Identifier",
+        f"{legit_tsv}:Zone.Identifier",
+        "CON:foo",
+        "CON .tsv",
+        "NUL .",
+        "LPT1 .txt",
+        r"\/host\share\leak.tsv",
+        r"/\host/share/leak.tsv",
+        "20261227000001-cat\x01.en.tsv",
+        "20261227000001-cat\n.en.tsv",
+        "20261227000001-cat\x7f.en.tsv",
+    ):
+        with pytest.raises(desk.StructuredError) as r_err:
+            controller._validate_http_render_tsv(bad_render_tsv, rp, None)
+        assert r_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD, bad_render_tsv
+    assert lstat_calls == [], lstat_calls
+
+    assert Path(controller._validate_http_render_tsv(legit_tsv.name, rp, None)).name == legit_tsv.name
+    assert Path(controller._validate_http_render_tsv(str(legit_tsv), rp, None)).name == legit_tsv.name
+
+    # 2. SEC-8F-4: get_cached_session, _prepare_lookup_tsv_impl TTL cache, & companion .txt containment + byte cap
+    tsv_adapter = desk.TsvStorageAdapter(resolved_paths=rp)
+    for bad_slug, bad_lang in (
+        ("sub/../../1-x", "en"),
+        ("*", "en"),
+        ("[a-z]*", "en"),
+        ("-flag", "en"),
+        ("CON", "en"),
+        ("cat", "../evil"),
+        ("cat", "en*"),
+        ("cat", ""),
+    ):
+        assert tsv_adapter.get_cached_session(bad_slug, bad_lang, 3600, results_dir=res_dir) is None
+    assert tsv_adapter.get_cached_session("cat", "en", 3600, results_dir=res_dir) == legit_tsv
+
+    assert desk._find_contained_prepare_ttl_hit(res_dir, "20261227000099-cat.en.tsv", 3600) == legit_tsv
+    assert desk._find_contained_prepare_ttl_hit(res_dir, "20261227000099-sub/../../1-x.en.tsv", 3600) is None
+    assert desk._find_contained_prepare_ttl_hit(res_dir, "20261227000099-[a-z].en.tsv", 3600) is None
+
+    # Companion .txt outside allowed_dir, symlink stat, and pre-read byte cap fail closed with INVALID_STATE
+    outside_txt = ws_root / "outside.txt"
+    outside_txt.write_text("Outside secret.", encoding="utf-8")
+    with pytest.raises(desk.StructuredError) as esc_txt_err:
+        desk._read_validated_companion_source(outside_txt, has_nonempty_sentences=True, allowed_dir=res_dir)
+    assert esc_txt_err.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    comp_txt = res_dir / "20261227000001-cat.en.txt"
+    comp_txt.write_text("Cat.", encoding="utf-8")
+    restored_ok = tsv_adapter.restore_session("20261227000001", results_dir=res_dir)
+    assert restored_ok["source_text"] == "Cat."
+
+    symlink_st = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_dev=1, st_ino=99, st_size=4, st_mtime_ns=1
+    )
+    lstat_overrides[os.path.normcase(os.path.abspath(str(comp_txt)))] = symlink_st
+    with pytest.raises(desk.StructuredError) as sym_txt_err:
+        tsv_adapter.restore_session("20261227000001", results_dir=res_dir)
+    assert sym_txt_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    lstat_overrides.clear()
+
+    monkeypatch.setattr(desk, "MAX_COMPANION_SOURCE_TXT_BYTES", 32)
+    comp_txt.write_text("A" * 64, encoding="utf-8")
+    with pytest.raises(desk.StructuredError) as cap_err:
+        tsv_adapter.restore_session("20261227000001", results_dir=res_dir)
+    assert cap_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    comp_txt.write_text("Cat.", encoding="utf-8")
+
+    # 3. SEC-8F-5: _run_render_flow_impl TSV-mode entry validation & contained write/read/unlink paths
+    cfg = configparser.ConfigParser()
+    cfg["storage"] = {"backend": "tsv"}
+    cfg["settings"] = {"default_target_language": "ru", "save_translation_text": "true", "save_source_text": "true"}
+    cfg["triggers"] = {
+        "run_text_translation": "manual",
+        "run_lemma_base_translation": "manual",
+        "run_lemma_enrichment": "manual",
+    }
+    cfg["rendering"] = {"display_mode": "monolithic"}
+    cfg["sentences_mode"] = {"enabled": "false"}
+    cfg["wordfill"] = {"enabled": "false"}
+
+    for bad_zid, bad_lang, bad_target in (
+        ("../pwned_render", "en", "ru"),
+        ("-bad", "en", "ru"),
+        ("CON", "en", "ru"),
+        ("00000000000000", "en", "ru"),
+        ("20261227000001", "../evil", "ru"),
+        ("20261227000001", "en*", "ru"),
+        ("20261227000001", "en", "../../pwned"),
+        ("20261227000001", "en", "CON"),
+    ):
+        cfg.set("settings", "default_target_language", bad_target)
+        with pytest.raises(desk.StructuredError) as rf_err:
+            desk._run_render_flow_impl(
+                "Cat.", bad_lang, bad_zid, "single", cfg, rp, tsv_path=str(legit_tsv), spawn_children=False
+            )
+        assert rf_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD, (bad_zid, bad_lang, bad_target)
+    assert list(ws_root.glob("*pwned*")) == []
+
+    # Valid TSV render writes translation text strictly inside results_dir
+    cfg.set("settings", "default_target_language", "ru")
+    html_ok = desk._run_render_flow_impl(
+        "Cat.", "en", "20261227000001", "single", cfg, rp, tsv_path=str(legit_tsv), spawn_children=False
+    )
+    assert "Cat" in html_ok
+    trans_out = res_dir / "20261227000001-cat.ru.txt"
+    assert trans_out.exists() and trans_out.read_text(encoding="utf-8") == "Kot."
+    assert desk._resolve_render_read_translation_txt(False, res_dir, "20261227000001", "cat", "ru") == trans_out
+    assert desk._resolve_render_read_translation_txt(False, res_dir, "../escape", "cat", "ru") is None

@@ -6451,21 +6451,42 @@ def _validate_optional_http_trace_id(raw: Any, *, field_name: str = "trace_id") 
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
 
 
+_WINDOWS_DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:(?=[/\\])")
+
+
+def _has_ascii_control_char(raw: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in raw)
+
+
+def _has_double_sep_prefix(raw: str) -> bool:
+    return len(raw) >= 2 and raw[0] in ("\\", "/") and raw[1] in ("\\", "/")
+
+
+def _has_unsafe_colon(raw: str) -> bool:
+    tail = raw[2:] if _WINDOWS_DRIVE_PREFIX_RE.match(raw) else raw
+    return ":" in tail
+
+
 def _is_windows_drive_relative(raw: str) -> bool:
     return len(raw) >= 2 and raw[0].isalpha() and raw[1] == ":" and (len(raw) == 2 or raw[2] not in ("\\", "/"))
 
 
 def _has_reserved_dos_segment(raw: str) -> bool:
-    for seg in re.split(r"[/\\]+", raw):
-        if seg and bundle_contracts.is_windows_reserved_device_name(seg.rstrip(" ")):
+    tail = raw[2:] if _WINDOWS_DRIVE_PREFIX_RE.match(raw) else raw
+    for seg in re.split(r"[/\\]+", tail):
+        if seg and bundle_contracts.is_windows_reserved_device_name(seg):
             return True
     return False
 
 
 def _is_unsafe_render_tsv_syntax(raw_tsv: str) -> bool:
-    if raw_tsv.startswith("\\\\") or raw_tsv.startswith("//"):
-        return True
-    return _is_windows_drive_relative(raw_tsv) or _has_reserved_dos_segment(raw_tsv)
+    return (
+        _has_ascii_control_char(raw_tsv)
+        or _has_double_sep_prefix(raw_tsv)
+        or _has_unsafe_colon(raw_tsv)
+        or _is_windows_drive_relative(raw_tsv)
+        or _has_reserved_dos_segment(raw_tsv)
+    )
 
 
 def _check_render_tsv_lexical_candidate(raw_tsv: str, results_abs: Path) -> Path:

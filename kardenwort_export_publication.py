@@ -2034,8 +2034,11 @@ def _write_pair_member_proof(
     dest_path: Path = item["dest"]
     canonical_dest: str = item["canonical_dest"]
     final_st = _lstat_or_missing(dest_path, label=label)
-    if final_st is None or getattr(final_st, "st_nlink", 1) != 1:
-        raise ExportPublicationError("INVALID_STATE", f"Published '{dest_path.name}' has unexpected link state.")
+    if not _has_positive_reg_stat(final_st) or getattr(final_st, "st_nlink", 1) != 1:
+        raise ExportPublicationError(
+            "INVALID_STATE", f"Published '{dest_path.name}' has unexpected file identity or link state."
+        )
+    assert final_st is not None
     proof_doc = _build_proof_payload(
         owner=item["rechecked"]["spec"]["owner"],
         canonical_dest=canonical_dest,
@@ -2066,8 +2069,11 @@ def _replace_pair_member_public(root_dir: Path, item: Dict[str, Any], *, label: 
     item["staged_consumed"] = True
     item["public_written"] = True
     new_st = _lstat_or_missing(dest_path, label=label)
-    if new_st is None:
-        raise ExportPublicationError("INVALID_STATE", f"Published '{dest_path.name}' vanished immediately.")
+    if not _has_positive_reg_stat(new_st) or getattr(new_st, "st_nlink", 1) != 1:
+        raise ExportPublicationError(
+            "INVALID_STATE", f"Published '{dest_path.name}' has unexpected file identity or link state."
+        )
+    assert new_st is not None
     return new_st
 
 
@@ -2153,7 +2159,7 @@ def _verify_restored_member_stat(
     expected_size: int,
 ) -> Optional[os.stat_result]:
     restored_st = _lstat_or_missing(dest_path, label="restored destination")
-    if not _is_valid_real_reg(restored_st):
+    if not _has_positive_reg_stat(restored_st) or getattr(restored_st, "st_nlink", 1) != 1:
         return None
     restored_sha, restored_size = _stream_file_sha256_and_size(dest_path, label="restored destination")
     if restored_sha != expected_sha or restored_size != expected_size:

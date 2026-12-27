@@ -4387,7 +4387,9 @@ class TsvStorageAdapter(StorageAdapter):
             has_nonempty_src = any(
                 validation["plan"].cell(row, "sentence_source").strip() for row in data_rows
             )
-            source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty_src)
+            source_text = _read_validated_companion_source(
+                txt_path, has_nonempty_sentences=has_nonempty_src, allowed_dir=target_dir
+            )
         elif tsv_contracts.is_exact_transfer_version(validation.get("transport_version")):
             desk_meta = validation.get("desk_meta")
             if isinstance(desk_meta, Mapping) and isinstance(desk_meta.get("session"), Mapping):
@@ -4437,14 +4439,7 @@ class TsvStorageAdapter(StorageAdapter):
         zid: Optional[str] = None,
         **kwargs,
     ) -> Optional[Path]:
-        if lookup_ttl_seconds <= 0 or not results_dir or not results_dir.exists():
-            return None
-        now = time.time()
-        for cached_file in results_dir.glob(f"*-{slug}.{source_language}.tsv"):
-            if cached_file.is_file():
-                if (now - cached_file.stat().st_mtime) <= lookup_ttl_seconds:
-                    return cached_file
-        return None
+        return _find_contained_cached_session_tsv(results_dir, slug, source_language, lookup_ttl_seconds)
 
     def save_tsv_rows_safely(
         self,
@@ -10512,6 +10507,222 @@ def _resolve_contained_results_write_path(results_dir: Any, filename: str, *, la
     return cand_raw
 
 
+MAX_COMPANION_SOURCE_TXT_BYTES = 10 * 1024 * 1024
+
+
+def _match_contained_ttl_file(
+    results_path: Path,
+    results_real: Path,
+    pattern: str,
+    lookup_ttl_seconds: int,
+) -> Optional[Path]:
+    now = time.time()
+    for cand in sorted(results_path.glob(pattern), key=lambda p: p.name):
+        verified = _contained_existing_results_file(results_real, cand)
+        if verified is None:
+            continue
+        try:
+            st = os.lstat(verified)
+        except OSError:
+            continue
+        if export_publication._is_valid_real_reg(st) and (now - st.st_mtime) <= lookup_ttl_seconds:
+            return verified
+    return None
+
+
+def _is_valid_ttl_cache_query(slug: Any, source_language: Any, lookup_ttl_seconds: int) -> Optional[str]:
+    if lookup_ttl_seconds <= 0 or not isinstance(slug, str) or not _is_safe_results_lookup_token(slug):
+        return None
+    lang_ok, clean_lang = _normalize_lookup_language(source_language)
+    return clean_lang if (lang_ok and clean_lang) else None
+
+
+def _find_contained_cached_session_tsv(
+    results_dir: Any,
+    slug: Any,
+    source_language: Any,
+    lookup_ttl_seconds: int,
+) -> Optional[Path]:
+    clean_lang = _is_valid_ttl_cache_query(slug, source_language, lookup_ttl_seconds)
+    root_pair = _resolve_results_root_for_lookup(results_dir) if clean_lang else None
+    if root_pair is None or not root_pair[0].exists():
+        return None
+    return _match_contained_ttl_file(
+        root_pair[0], root_pair[1], f"*-{slug}.{clean_lang}.tsv", lookup_ttl_seconds
+    )
+
+
+def _find_contained_prepare_ttl_hit(
+    results_dir: Any,
+    cache_key: str,
+    ttl_seconds: int,
+) -> Optional[Path]:
+    if ttl_seconds <= 0:
+        return None
+    m = re.match(r"^\d{14}-(.+)", cache_key)
+    if not m or not _is_safe_results_lookup_token(m.group(1)):
+        return None
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    if root_pair is None or not root_pair[0].exists():
+        return None
+    return _match_contained_ttl_file(root_pair[0], root_pair[1], f"*-{m.group(1)}", ttl_seconds)
+
+
+def _check_existing_contained_working_tsv(
+    results_dir: Any,
+    working_tsv_path: Path,
+    ttl_seconds: int,
+) -> Optional[Path]:
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    verified = _contained_existing_results_file(root_pair[1], working_tsv_path) if root_pair else None
+    if verified is None:
+        return None
+    try:
+        st = os.lstat(verified)
+    except OSError:
+        return None
+    if ttl_seconds <= 0 or (time.time() - st.st_mtime) <= ttl_seconds:
+        return verified
+    return None
+
+
+def _validate_tsv_render_identity(
+    is_sqlite: bool,
+    read_only_preview: bool,
+    zid: Any,
+    language: Any,
+    target_lang: Any,
+) -> None:
+    if is_sqlite or read_only_preview:
+        return
+    _validate_lookup_identity(zid, language, target_lang)
+
+
+def _unlink_contained_results_file(results_real: Path, candidate: Path, *, label: str) -> None:
+    verified = _contained_existing_results_file(results_real, candidate)
+    if verified is None:
+        return
+    try:
+        verified.unlink()
+    except OSError as exc:
+        logger.debug("Could not remove %s '%s': %s", label, verified.name, exc)
+
+
+def _cleanup_contained_render_markers(results_dir: Any, zid: str) -> None:
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    prefix = str(zid)[:14]
+    if root_pair is None or not root_pair[0].exists() or not _is_safe_results_lookup_token(prefix):
+        return
+    for marker in root_pair[0].glob(f"{prefix}*"):
+        if marker.suffix in (".base_translation_done", ".enrichment_done", ".the_cut_done"):
+            _unlink_contained_results_file(root_pair[1], marker, label="stale marker")
+
+
+def _cleanup_contained_stub_artifacts(
+    results_dir: Any,
+    master_tsv_path: Path,
+    zid: str,
+    master_slug: str,
+    language: str,
+    target_lang: str,
+) -> None:
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    if root_pair is None:
+        return
+    targets = [
+        master_tsv_path,
+        _resolve_contained_results_write_path(results_dir, f"{zid}-{master_slug}.{language}.txt", label="stub source"),
+    ]
+    if target_lang:
+        targets.append(
+            _resolve_contained_results_write_path(
+                results_dir, f"{zid}-{master_slug}.{target_lang}.txt", label="stub translation"
+            )
+        )
+    for stub_file in targets:
+        _unlink_contained_results_file(root_pair[1], stub_file, label="stub artifact")
+
+
+def _resolve_render_sub_tsv_path(
+    is_sqlite: bool,
+    results_dir: Any,
+    sub_zid: str,
+    sub_slug: str,
+    language: str,
+) -> Path:
+    filename = f"{sub_zid}-{sub_slug}.{language}.tsv"
+    if is_sqlite:
+        return Path(results_dir) / filename
+    return _resolve_contained_results_write_path(results_dir, filename, label="child TSV")
+
+
+def _resolve_tsv_render_working_path(
+    results_dir: Any,
+    tsv_path: Any,
+    zid: str,
+    slug: str,
+    language: str,
+    *,
+    read_only_preview: bool = False,
+) -> Path:
+    if tsv_path:
+        return Path(tsv_path)
+    filename = f"{zid}-{slug}.{language}.tsv"
+    if read_only_preview:
+        return Path(results_dir) / filename
+    return _resolve_contained_results_write_path(results_dir, filename, label="working TSV")
+
+
+def _write_validated_render_source_txt(source_text_path: Optional[Path], text: str, eff_mode: str) -> None:
+    if source_text_path is None:
+        return
+    existing = _validate_existing_source_path(source_text_path, label="source text")
+    if eff_mode == "single" or existing is None:
+        source_text_path.write_text(text, encoding="utf-8")
+
+
+def _write_contained_render_translation_txt(
+    results_dir: Any,
+    zid: str,
+    tsv_slug: str,
+    target_lang: str,
+    text: str,
+    eff_mode: str,
+    sentence_translations: Any,
+    *,
+    save_flag: bool,
+    overwrite: bool,
+) -> None:
+    if not save_flag:
+        return
+    if not target_lang:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Missing target language for translation text output.")
+    translation_text_path = _resolve_contained_results_write_path(
+        results_dir, f"{zid}-{tsv_slug}.{target_lang}.txt", label="translation text"
+    )
+    _write_translation_txt(
+        text, eff_mode, sentence_translations, translation_text_path, save_flag=save_flag, overwrite=overwrite
+    )
+
+
+def _resolve_render_read_translation_txt(
+    is_sqlite: bool,
+    results_dir: Any,
+    zid: str,
+    slug: str,
+    target_lang: str,
+    *,
+    read_only_preview: bool = False,
+) -> Optional[Path]:
+    if is_sqlite or read_only_preview or not target_lang:
+        return None
+    filename = f"{zid}-{slug}.{target_lang}.txt"
+    if not bundle_contracts.is_safe_path_component(filename, max_len=255):
+        return None
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    return _contained_existing_results_file(root_pair[1], root_pair[0] / filename) if root_pair else None
+
+
 def find_working_tsv(results_dir, zid, language="en", storage_adapter=None, *, allow_direct_path: bool = False):
     if not zid or "\x00" in str(zid):
         return None
@@ -13098,6 +13309,31 @@ def _parse_bundle_filename_slug_and_language(filename: str) -> Tuple[str, str]:
     return ("" if has_zid else stem), parsed_lang
 
 
+def _list_dir_txt_names(dir_path: Path) -> List[str]:
+    return [
+        entry.name
+        for entry in sorted(dir_path.iterdir(), key=lambda p: p.name.lower())
+        if entry.suffix.lower() == ".txt" and (entry.is_file() or entry.is_symlink())
+    ]
+
+
+def _is_single_dir_entry_name(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and not any(ch in name for ch in ("\x00", "/", "\\"))
+
+
+def _verify_contained_companion_txt(dir_path: Path, matched_name: str) -> Path:
+    root_pair = _resolve_results_root_for_lookup(dir_path)
+    if root_pair is None or not _is_single_dir_entry_name(matched_name):
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Unsafe companion source TXT '{matched_name}'.")
+    verified = _contained_existing_results_file(root_pair[1], root_pair[0] / matched_name)
+    if verified is None or _validate_existing_source_path(verified, label="companion source TXT") is None:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Refusing companion source TXT outside directory or via symlink '{matched_name}'.",
+        )
+    return verified
+
+
 def _resolve_companion_source_txt_with_origin(
     tsv_path: Path,
     zid: str,
@@ -13109,11 +13345,6 @@ def _resolve_companion_source_txt_with_origin(
         return None, None
     dir_path = Path(target_dir)
     _, src_lang = _parse_tsv_filename_slug_and_language(tsv_path)
-    dir_txt_names = [
-        entry.name
-        for entry in sorted(dir_path.iterdir(), key=lambda p: p.name.lower())
-        if entry.is_file() and entry.suffix.lower() == ".txt"
-    ]
     try:
         matched_name, origin = tsv_contracts.select_companion_source_txt(
             Path(tsv_path).name,
@@ -13121,11 +13352,13 @@ def _resolve_companion_source_txt_with_origin(
             slug=slug,
             source_lang=src_lang,
             target_lang=str(target_lang or ""),
-            dir_txt_names=dir_txt_names,
+            dir_txt_names=_list_dir_txt_names(dir_path),
         )
     except tsv_contracts.TsvContractError as err:
         raise StructuredError(ErrorCode.INVALID_STATE, err.message) from err
-    return (dir_path / matched_name, origin) if matched_name is not None else (None, None)
+    if matched_name is None:
+        return None, None
+    return _verify_contained_companion_txt(dir_path, matched_name), origin
 
 
 def _resolve_companion_source_txt_path(
@@ -13322,12 +13555,49 @@ def _cleanup_owned_scratch_paths(*paths: Optional[Path]) -> None:
                 pass
 
 
-def _read_validated_companion_source(txt_path: Path, *, has_nonempty_sentences: bool) -> str:
-    raw_bytes = txt_path.read_bytes()
+def _read_stat_bounded_source_bytes(path: Path, *, max_bytes: int, label: str) -> bytes:
+    try:
+        st = export_publication._lstat_or_missing(path, label=label)
+        if st is None or not export_publication._is_valid_real_reg(st):
+            raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing non-regular or missing {label} '{path.name}'.")
+        if int(st.st_size) > max_bytes:
+            raise StructuredError(ErrorCode.INVALID_STATE, f"Oversized {label} '{path.name}' exceeds size limit.")
+        return export_publication._read_bounded_bytes(path, max_bytes=max_bytes, label=label)
+    except export_publication.ExportPublicationError as pub_err:
+        raise _structured_from_export_pub(pub_err) from pub_err
+
+
+def _read_bounded_companion_bytes(
+    txt_path: Path,
+    *,
+    allowed_dir: Optional[Path] = None,
+    max_bytes: Optional[int] = None,
+) -> bytes:
+    cap = MAX_COMPANION_SOURCE_TXT_BYTES if max_bytes is None else max_bytes
+    validated = _validate_existing_source_path(txt_path, label="companion source TXT")
+    if validated is None:
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Companion source TXT missing: '{Path(txt_path).name}'.")
+    if allowed_dir is not None:
+        root_pair = _resolve_results_root_for_lookup(allowed_dir)
+        if root_pair is None or _contained_existing_results_file(root_pair[1], validated) is None:
+            raise StructuredError(
+                ErrorCode.INVALID_STATE,
+                f"Refusing companion source TXT escaping authorized directory '{validated.name}'.",
+            )
+    return _read_stat_bounded_source_bytes(validated, max_bytes=cap, label="companion source TXT")
+
+
+def _read_validated_companion_source(
+    txt_path: Path,
+    *,
+    has_nonempty_sentences: bool,
+    allowed_dir: Optional[Path] = None,
+) -> str:
+    raw_bytes = _read_bounded_companion_bytes(txt_path, allowed_dir=allowed_dir)
     try:
         return tsv_contracts.validate_companion_source_text(
             raw_bytes,
-            filename=txt_path.name,
+            filename=Path(txt_path).name,
             has_nonempty_sentences=has_nonempty_sentences,
         )
     except tsv_contracts.TsvContractError as err:
@@ -14005,18 +14275,13 @@ def _prepare_lookup_tsv_impl(text, language, target_lang, config, resolved_paths
 
     if not is_sqlite:
         results_dir.mkdir(parents=True, exist_ok=True)
-        if working_tsv_path.exists():
-            if ttl_seconds <= 0 or (time.time() - working_tsv_path.stat().st_mtime) <= ttl_seconds:
-                return working_tsv_path
+        existing_hit = _check_existing_contained_working_tsv(results_dir, working_tsv_path, ttl_seconds)
+        if existing_hit is not None:
+            return existing_hit
 
-        if ttl_seconds > 0:
-            m = re.match(r'^\d{14}-(.+)', cache_key)
-            if m:
-                slug_part = m.group(1)
-                for cached_file in results_dir.glob(f"*-{slug_part}"):
-                    if cached_file.is_file():
-                        if (time.time() - cached_file.stat().st_mtime) <= ttl_seconds:
-                            return cached_file
+        cached_hit = _find_contained_prepare_ttl_hit(results_dir, cache_key, ttl_seconds)
+        if cached_hit is not None:
+            return cached_hit
 
         # Clean up any leftover .updates from previous sessions to avoid polling stale data
         updates_dir = working_tsv_path.parent / f"{working_tsv_path.stem}.updates"
@@ -15907,6 +16172,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
         config, resolved_paths, storage_override=_render_storage_override, read_only=read_only
     )
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
+    _validate_tsv_render_identity(is_sqlite, read_only_preview, zid, language, target_lang)
 
     if tsv_path and not is_sqlite:
         try:
@@ -16253,19 +16519,16 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
         kardenwort_workspace = resolved_paths['kardenwort_workspace']
         kw_config = load_kardenwort_config(kardenwort_workspace)
         results_dir = resolve_results_dir(resolved_paths, kw_config)
-        if _file_updates_enabled(config) and results_dir.exists():
+        if _file_updates_enabled(config):
             # Cleanup old markers from previous runs with the same ZID to prevent race conditions
-            for marker in results_dir.glob(f"{zid[:14]}*"):
-                if marker.suffix in ['.base_translation_done', '.enrichment_done', '.the_cut_done']:
-                    try:
-                        marker.unlink()
-                    except OSError as exc:
-                        logger.debug(f"Could not remove stale marker '{marker}': {exc}")
+            _cleanup_contained_render_markers(results_dir, zid)
 
         if not is_sqlite:
             results_dir.mkdir(parents=True, exist_ok=True)
             # Write master translation file
-            master_trans_path = results_dir / f"{zid}-{master_slug}.{target_lang}.txt"
+            master_trans_path = _resolve_contained_results_write_path(
+                results_dir, f"{zid}-{master_slug}.{target_lang}.txt", label="master translation"
+            )
             master_trans_path.write_text(translated_paragraph, encoding='utf-8')
 
         with TraceTimer("the_cut", zid, config, resolved_paths):
@@ -16289,10 +16552,14 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                 sub_slug = generate_slug(sub_text)
 
                 if not is_sqlite:
-                    sub_txt_path = results_dir / f"{sub_zid}-{sub_slug}.{language}.txt"
+                    sub_txt_path = _resolve_contained_results_write_path(
+                        results_dir, f"{sub_zid}-{sub_slug}.{language}.txt", label="child source"
+                    )
                     sub_txt_path.write_text(sub_text, encoding='utf-8')
 
-                    sub_trans_path = results_dir / f"{sub_zid}-{sub_slug}.{target_lang}.txt"
+                    sub_trans_path = _resolve_contained_results_write_path(
+                        results_dir, f"{sub_zid}-{sub_slug}.{target_lang}.txt", label="child translation"
+                    )
                     sub_trans_path.write_text(sub_trans, encoding='utf-8')
 
                 sub_rows = []
@@ -16368,7 +16635,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                     role_fields=role_fields,
                 )
 
-                sub_tsv_path = results_dir / f"{sub_zid}-{sub_slug}.{language}.tsv"
+                sub_tsv_path = _resolve_render_sub_tsv_path(is_sqlite, results_dir, sub_zid, sub_slug, language)
                 if is_sqlite:
                     child_sentences = [{
                         "session_zid": sub_zid,
@@ -16421,16 +16688,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
 
         if parent_mode == 'stub':
             if not is_sqlite:
-                for stub_file in (
-                    master_tsv_path,
-                    results_dir / f"{zid}-{master_slug}.{language}.txt",
-                    results_dir / f"{zid}-{master_slug}.{target_lang}.txt",
-                ):
-                    try:
-                        if stub_file.exists():
-                            stub_file.unlink()
-                    except OSError as exc:
-                        logger.debug(f"Failed removing stub artifact '{stub_file}': {exc}")
+                _cleanup_contained_stub_artifacts(results_dir, master_tsv_path, zid, master_slug, language, target_lang)
             _remove_compatibility_updates(master_tsv_path, config)
             try:
                 storage_adapter = get_storage_adapter(config, resolved_paths, storage_override=_render_storage_override)
@@ -16531,13 +16789,25 @@ html, body {{
             )
 
     if is_mismatch:
-        working_tsv_path = str(extract_zid(tsv_path) if tsv_path else zid) if is_sqlite else (Path(tsv_path) if tsv_path else results_dir / f"{zid}-{slug}.{language}.tsv")
+        working_tsv_path = (
+            str(extract_zid(tsv_path) if tsv_path else zid)
+            if is_sqlite
+            else _resolve_tsv_render_working_path(
+                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview
+            )
+        )
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file']) if (resolved_paths and 'anki_mapping_file' in resolved_paths) else {}
         comments = []
         headers = ["WordSource", "WordDestination", "WordSourceInflectedForm", "WordSourceIPA", "WordSourceMorphologyAI", "DeskSelected"]
         data_rows = []
     elif preloaded_bundle is not None:
-        working_tsv_path = str(preloaded_bundle.get("session_zid") or zid) if is_sqlite else (Path(tsv_path) if tsv_path else results_dir / f"{zid}-{slug}.{language}.tsv")
+        working_tsv_path = (
+            str(preloaded_bundle.get("session_zid") or zid)
+            if is_sqlite
+            else _resolve_tsv_render_working_path(
+                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview
+            )
+        )
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file']) if (resolved_paths and 'anki_mapping_file' in resolved_paths and Path(resolved_paths['anki_mapping_file']).exists()) else {}
         comments = list(preloaded_bundle.get("comments") or [])
         if preloaded_bundle.get("words") and preloaded_bundle.get("headers") and preloaded_bundle.get("data_rows"):
@@ -16550,12 +16820,24 @@ html, body {{
         if not headers:
             headers = ["WordSource", "WordDestination", "WordSourceInflectedForm", "WordSourceIPA", "WordSourceMorphologyAI", "DeskSelected"]
     elif (tsv_path and (Path(tsv_path).exists() or is_sqlite)) or (is_sqlite and session_exists_in_storage):
-        working_tsv_path = str(extract_zid(tsv_path) if tsv_path else zid) if is_sqlite else (Path(tsv_path) if tsv_path else results_dir / f"{zid}-{slug}.{language}.tsv")
+        working_tsv_path = (
+            str(extract_zid(tsv_path) if tsv_path else zid)
+            if is_sqlite
+            else _resolve_tsv_render_working_path(
+                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview
+            )
+        )
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
         comments, headers, data_rows = storage_adapter.load_tsv_rows(working_tsv_path)
     elif cached_session_bundle and cached_session_bundle.get("session"):
         cached_zid = cached_session_bundle["session"].get("zid")
-        working_tsv_path = str(cached_zid) if is_sqlite else results_dir / f"{cached_zid}-{slug}.{language}.tsv"
+        working_tsv_path = (
+            str(cached_zid)
+            if is_sqlite
+            else _resolve_contained_results_write_path(
+                results_dir, f"{cached_zid}-{slug}.{language}.tsv", label="cached working TSV"
+            )
+        )
         if is_sqlite and cached_zid:
             zid = str(cached_zid)
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
@@ -16819,10 +17101,7 @@ html, body {{
 
     source_text_path = None if is_sqlite else working_tsv_path.with_suffix('.txt')
     if not read_only and not is_sqlite and not is_mismatch:
-        if eff_mode == 'single':
-            source_text_path.write_text(text, encoding='utf-8')
-        elif not source_text_path.exists():
-            source_text_path.write_text(text, encoding='utf-8')
+        _write_validated_render_source_txt(source_text_path, text, eff_mode)
 
     dest_cols = []
     if col_sentence_dest_orig != -1 and col_sentence_dest_orig not in dest_cols:
@@ -16909,9 +17188,11 @@ html, body {{
                     )
                 if not is_sqlite:
                     eff_mode = _effective_text_mode(text, text_mode)
-                    translation_text_path = results_dir / f"{zid}-{tsv_slug}.{target_lang}.txt"
                     save_translation_text = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
-                    _write_translation_txt(text, eff_mode, sentence_translations_raw, translation_text_path, save_flag=save_translation_text, overwrite=True)
+                    _write_contained_render_translation_txt(
+                        results_dir, zid, tsv_slug, target_lang, text, eff_mode,
+                        sentence_translations_raw, save_flag=save_translation_text, overwrite=True,
+                    )
 
 
         except TranslationAlignmentError as tae:
@@ -16945,9 +17226,11 @@ html, body {{
                 )
             if not is_sqlite:
                 eff_mode = _effective_text_mode(text, text_mode)
-                translation_text_path = results_dir / f"{zid}-{tsv_slug}.{target_lang}.txt"
                 save_translation_text = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
-                _write_translation_txt(text, eff_mode, sentence_translations_raw, translation_text_path, save_flag=save_translation_text, overwrite=True)
+                _write_contained_render_translation_txt(
+                    results_dir, zid, tsv_slug, target_lang, text, eff_mode,
+                    sentence_translations_raw, save_flag=save_translation_text, overwrite=True,
+                )
             run_enrich = 'manual'
 
         if run_base == 'auto' and has_untranslated_lemmas and not children_tsv_paths:
@@ -17018,7 +17301,9 @@ html, body {{
                     with file_lock(working_tsv_path):
                         save_tsv_rows_safely(working_tsv_path, comments, headers, data_rows)
 
-    translation_text_path = results_dir / f"{zid}-{tsv_slug}.{target_lang}.txt"
+    translation_text_path = _resolve_render_read_translation_txt(
+        is_sqlite, results_dir, zid, tsv_slug, target_lang, read_only_preview=read_only_preview
+    )
 
     extracted_translations = {}
     for row in data_rows:
@@ -17079,7 +17364,7 @@ html, body {{
         sentence_provenance = getattr(sentence_translations_raw, 'provenance', f"live:{main_text_provider}")
     elif not is_sqlite and 'translated_paragraph' in locals() and translated_paragraph and str(translated_paragraph).strip() and not translation_fast_failed:
         sentence_provenance = split_text_provenance or getattr(translated_paragraph, 'provenance', f"live:{main_text_provider}")
-        if not is_sqlite and translation_text_path.exists():
+        if not is_sqlite and translation_text_path is not None:
             translation_lines = translation_text_path.read_text(encoding='utf-8').splitlines()
             if eff_mode == 'single':
                 sentence_translations[0] = " ".join(translation_lines)
@@ -17097,7 +17382,7 @@ html, body {{
                         c_idx += 1
                     else:
                         sentence_translations[a_idx] = ""
-    elif not is_sqlite and translation_text_path.exists():
+    elif not is_sqlite and translation_text_path is not None:
         stored_sent_prov = next((s.get("text_provenance") for s in db_sents if s.get("text_provenance")), None) if (is_sqlite and db_sents) else None
         sentence_provenance = stored_sent_prov if stored_sent_prov else ("cached:file" if not is_sqlite else None)
         translation_lines = translation_text_path.read_text(encoding='utf-8').splitlines()
@@ -17160,9 +17445,11 @@ html, body {{
 
     if not read_only and not is_sqlite and not is_mismatch:
         save_translation_text = config.getboolean(SEC_SETTINGS, 'save_translation_text', fallback=False)
-        translation_text_path = results_dir / f"{zid}-{tsv_slug}.{target_lang}.txt"
         eff_mode = _effective_text_mode(text, text_mode)
-        _write_translation_txt(text, eff_mode, sentence_translations, translation_text_path, save_flag=save_translation_text, overwrite=False)
+        _write_contained_render_translation_txt(
+            results_dir, zid, tsv_slug, target_lang, text, eff_mode,
+            sentence_translations, save_flag=save_translation_text, overwrite=False,
+        )
 
     worker_launched = False
     if not read_only and not is_mismatch and not llm_filled:
@@ -28393,7 +28680,9 @@ def _resolve_migration_source_text(
     )
     has_nonempty = any(str(s.get("sentence_source") or "").strip() for s in sent_map.values())
     if txt_path is not None:
-        source_text = _read_validated_companion_source(txt_path, has_nonempty_sentences=has_nonempty)
+        source_text = _read_validated_companion_source(
+            txt_path, has_nonempty_sentences=has_nonempty, allowed_dir=tsv_path.parent
+        )
         return source_text, origin or "companion_exact"
     if desk_meta is not None:
         return desk_meta["session"]["source_raw_text"], "desk_metadata"

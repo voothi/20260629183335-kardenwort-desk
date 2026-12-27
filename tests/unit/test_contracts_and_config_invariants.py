@@ -5058,3 +5058,55 @@ def test_step723_phase8e_redaction_redos_spaced_tail_and_literal_secret_order_pu
         bc.redact_sensitive_text("Visit https://example.org/ok?token=topsecret123&x=1 now")
         == "Visit https://example.org/ok?token=[REDACTED]&x=1 now"
     )
+
+
+def test_step723_phase8g_redaction_unclosed_redos_truncated_kv_dos_stems_and_secret_tiebreak_pure_contracts():
+    """Step 7.23 Phase 8G (CODE-8E-1, SEC-8F-1/CODE-8E-2, SEC-8F-2, CODE-8E-I1): Pure redaction & DOS guards."""
+    import time
+    import kardenwort_bundle_contracts as bc
+
+    # 1. CODE-8E-1: Unclosed double/single-quoted repeated private-export markers stay linear O(N) (< 250ms)
+    for label, sample, check_absent in (
+        ("unclosed-dq-m", '"' + "_kardenwort_exports/.m" * 1500, False),
+        ("unclosed-sq-det", "'" + "_kardenwort_exports/detached_import" * 1500, False),
+        ("unclosed-dq-spaced", '"' + "_kardenwort_exports/.m " * 1000, True),
+        ("unclosed-dq-trunc-path", 'err "rel/_kardenwort_exports/.m/p/my file.kwmeta', True),
+        ("closed-dq-m", '"' + "_kardenwort_exports/.m" * 1000 + '"', True),
+    ):
+        t0 = time.perf_counter()
+        out = bc.redact_sensitive_text(sample)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 250.0, (label, elapsed_ms)
+        assert "[PATH]" in out, (label, out[:120])
+        if check_absent:
+            assert "_kardenwort_exports" not in out, (label, out[:120])
+
+    assert bc.redact_sensitive_text('msg "rel/_kardenwort_exports/.m/p/a b.kwmeta" ok') == 'msg "[PATH]" ok'
+    assert bc.redact_sensitive_text("msg 'rel/_kardenwort_exports/detached_import/op/a b.tsv' ok") == "msg '[PATH]' ok"
+
+    # 2. SEC-8F-1 / CODE-8E-2: Truncated/unclosed quoted KV secrets redact cleanly while preserving closed & unquoted
+    for sample, expected, forbidden in (
+        ('{"api_key": "sk-live-secret12345', '{"api_key": [REDACTED]', "sk-live-secret12345"),
+        ('password="unclosed_secret_value', "password=[REDACTED]", "unclosed_secret_value"),
+        ("x-api-token: 'truncated_token_val", "x-api-token: [REDACTED]", "truncated_token_val"),
+        ('password="line1_secret\nnext_line_safe"', 'password=[REDACTED]\nnext_line_safe"', "line1_secret"),
+        ('{"api_key": "sk-live-secret12345"}', '{"api_key": [REDACTED]}', "sk-live-secret12345"),
+        ('{"api_key": secret_val"trailing}', '{"api_key": [REDACTED]"trailing}', "secret_val"),
+        ("secret=val'tail", "secret=[REDACTED]'tail", "=val"),
+    ):
+        got = bc.redact_sensitive_text(sample)
+        assert got == expected, (sample, got)
+        assert forbidden not in got, (sample, got)
+
+    # 3. CODE-8E-I1: _redact_literal_secrets sorts deterministically by (-len(value), value)
+    out_ab_first = bc.redact_sensitive_text("abc", secrets=("ab", "bc"))
+    out_bc_first = bc.redact_sensitive_text("abc", secrets=("bc", "ab"))
+    assert out_ab_first == "[redacted]c" and out_bc_first == out_ab_first
+
+    # 4. SEC-8F-2 pure DOS device stem normalization (ADS colon, dot extension, trailing spaces/dots)
+    for bad_dos in (
+        "CON", "con.tsv", "CON:foo", "CON .tsv", "CON .", "NUL .txt", "LPT1:stream", "COM9..tsv", "aux :$DATA",
+    ):
+        assert bc.is_windows_reserved_device_name(bad_dos) is True, bad_dos
+    for safe_name in ("", " . ", "console.tsv", "20261227000001-con.en.tsv", "my_nul.txt"):
+        assert bc.is_windows_reserved_device_name(safe_name) is False, safe_name

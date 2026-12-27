@@ -319,10 +319,11 @@ def _has_unsafe_dot_boundary(value: str) -> bool:
 
 
 def is_windows_reserved_device_name(value: str) -> bool:
-    """Return True iff value matches a Windows reserved DOS device stem (exact or before first dot)."""
+    """Return True iff value matches a Windows reserved DOS device stem (ignoring ADS colon, dot, trailing spaces)."""
     if not value:
         return False
-    return value.split(".", 1)[0].lower() in _WINDOWS_RESERVED_DEVICE_STEMS
+    stem = value.split(":", 1)[0].split(".", 1)[0].rstrip(" .").lower()
+    return stem in _WINDOWS_RESERVED_DEVICE_STEMS
 
 
 def is_safe_path_component(value: str, *, max_len: int = MAX_PATH_COMPONENT_CHARS) -> bool:
@@ -3460,7 +3461,7 @@ _REDACT_BEARER_TOKEN_RE = re.compile(
 )
 _REDACT_SECRET_KV_RE = re.compile(
     r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b'''
-    r'''(["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;&#"']+)''',
+    r'''(["']?\s*[:=]\s*)(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;&#"']+)''',
     re.IGNORECASE,
 )
 _REDACT_POSIX_ROOTS = r'/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/'
@@ -3489,8 +3490,8 @@ _REDACT_UNC_PATH_RE = re.compile(
     rf'(?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
 )
 _REDACT_PRIVATE_EXPORT_PATH_RE = re.compile(
-    r'(?<=")[^"\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^"\r\n]*(?=")'
-    r"|(?<=')[^'\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^'\r\n]*(?=')"
+    r'(?<=")(?=[^"\r\n]*")[^"\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^"\r\n]*(?=")'
+    r"|(?<=')(?=[^'\r\n]*')[^'\r\n]*_kardenwort_exports[/\\](?:\.m|detached_import)[^'\r\n]*(?=')"
     rf'|(?<![^{_REDACT_PRIVATE_TOKEN_STOP}])(?:[^{_REDACT_PRIVATE_TOKEN_STOP}]*[/\\])?'
     r'_kardenwort_exports[/\\](?:\.m|detached_import)'
     rf'(?:[/\\](?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_PRIVATE_TAIL_EXT}|{_REDACT_PRIVATE_TAIL_PLAIN}))?',
@@ -3519,8 +3520,7 @@ def redact_url_tokens(text: Any) -> str:
 def _redact_literal_secrets(text: str, secrets: Sequence[str]) -> str:
     ordered = sorted(
         {value for value in secrets if isinstance(value, str) and value},
-        key=len,
-        reverse=True,
+        key=lambda value: (-len(value), value),
     )
     redacted = text
     for value in ordered:

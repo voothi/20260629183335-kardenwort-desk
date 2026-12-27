@@ -13408,3 +13408,105 @@ def test_step723_phase8e_sec8d5_zero_inode_and_regular_file_repeat_and_pending_g
             label="finalize zero",
         )
     assert fin_exc.value.error_code == "INVALID_STATE"
+
+
+def test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8G (SEC-8F-3/CODE-8E-3): Paired proof, replace, and rollback enforce positive unshared reg."""
+    import hashlib
+    import os
+    import stat
+    from types import SimpleNamespace
+    import kardenwort_export_publication as ep
+
+    root_dir = tmp_path / "fav_8g"
+    root_dir.mkdir()
+    dest = root_dir / "20261227000020-pair.en.tsv"
+    payload = b"TokenOrder\tWordSource\n0\tCat\n"
+    dest.write_bytes(payload)
+    sha = hashlib.sha256(payload).hexdigest()
+    real_st = os.lstat(dest)
+    pos_dev, pos_ino = int(real_st.st_dev), int(real_st.st_ino)
+    assert pos_dev > 0 and pos_ino > 0
+
+    bad_stats = (
+        ("zero_inode", SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644, st_nlink=1, st_dev=0, st_ino=0,
+            st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+        )),
+        ("dir_mode", SimpleNamespace(
+            st_mode=stat.S_IFDIR | 0o755, st_nlink=1, st_dev=pos_dev, st_ino=pos_ino,
+            st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+        )),
+        ("symlink_mode", SimpleNamespace(
+            st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_dev=pos_dev, st_ino=pos_ino,
+            st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+        )),
+        ("hardlink_nlink2", SimpleNamespace(
+            st_mode=stat.S_IFREG | 0o644, st_nlink=2, st_dev=pos_dev, st_ino=pos_ino,
+            st_size=len(payload), st_mtime_ns=real_st.st_mtime_ns,
+        )),
+    )
+
+    state: dict[str, Any] = {"target": None, "override": None}
+    orig_lstat = ep._lstat_or_missing
+
+    def _patched_lstat(path_arg: Path, *, label: str):
+        if state["target"] is not None and path_arg == state["target"]:
+            return state["override"]
+        return orig_lstat(path_arg, label=label)
+
+    monkeypatch.setattr(ep, "_lstat_or_missing", _patched_lstat)
+
+    canonical_dest = os.path.normcase(str(dest))
+    item_proof = {
+        "dest": dest,
+        "canonical_dest": canonical_dest,
+        "rechecked": {"spec": {"owner": {"kind": "project", "project_id": 1}}},
+        "payload_sha": sha,
+        "payload_bytes": payload,
+    }
+
+    # 1. _write_pair_member_proof & _verify_restored_member_stat refuse zero-inode, non-regular, and st_nlink != 1
+    for label, bad_st in bad_stats:
+        state["target"] = dest
+        state["override"] = bad_st
+        with pytest.raises(ep.ExportPublicationError) as pf_exc:
+            ep._write_pair_member_proof(root_dir, item_proof, f"op_pf_{label}", label="pair proof")
+        assert pf_exc.value.error_code == "INVALID_STATE", label
+        assert ep._verify_restored_member_stat(dest, sha, len(payload)) is None, label
+
+    # Valid positive unshared regular file succeeds for both proof write and restored stat check
+    state["target"] = None
+    ep._write_pair_member_proof(root_dir, item_proof, "op_pf_ok", label="pair proof")
+    proof_read = ep.read_ownership_proof(root_dir, canonical_dest)
+    assert proof_read["status"] == "valid"
+    assert ep._verify_restored_member_stat(dest, sha, len(payload)) is not None
+
+    # 2. _replace_pair_member_public refuses zero-inode, non-regular, and st_nlink != 1 after publish
+    for idx, (label, bad_st) in enumerate(bad_stats):
+        fresh_dest = root_dir / f"2026122700002{idx}-fresh.en.tsv"
+        staged_p, staged_id = ep.stage_bytes_exclusive_private(root_dir, f"st8g_{idx}", payload, label="stage")
+        state["target"] = fresh_dest
+        state["override"] = bad_st
+        replace_item = {
+            "dest": fresh_dest,
+            "staged_path": staged_p,
+            "staged_id": staged_id,
+            "rechecked": {"status": "fresh"},
+        }
+        with pytest.raises(ep.ExportPublicationError) as rep_exc:
+            ep._replace_pair_member_public(root_dir, replace_item, label="pair replace")
+        assert rep_exc.value.error_code == "INVALID_STATE", label
+
+    # Valid fresh pair replace returns positive unshared regular stat
+    state["target"] = None
+    ok_dest = root_dir / "20261227000029-fresh-ok.en.tsv"
+    ok_staged, ok_staged_id = ep.stage_bytes_exclusive_private(root_dir, "st8g_ok", payload, label="stage")
+    ok_st = ep._replace_pair_member_public(
+        root_dir,
+        {"dest": ok_dest, "staged_path": ok_staged, "staged_id": ok_staged_id, "rechecked": {"status": "fresh"}},
+        label="pair replace",
+    )
+    assert ep._has_positive_reg_stat(ok_st) and getattr(ok_st, "st_nlink", 1) == 1
