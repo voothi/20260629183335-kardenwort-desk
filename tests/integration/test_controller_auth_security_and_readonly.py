@@ -9465,3 +9465,315 @@ process.stdout.write(JSON.stringify({ ok: true, checks: 10 }));
         < desk_src.index('"features/save-history.js"')
         < desk_src.index('"app.js"')
     )
+
+
+def test_step724_snapshot_r4_worktree_mixed_attempt_rehearsal_and_drift_controls(tmp_path: Path):
+    """Step 7.24 Phase 6 (R4): Worktree dirtiness variants, rehearsal-as-final, mixed attempts, and pre-tag drift."""
+    from scripts import snapshot_check as sc
+
+    def _git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return proc.stdout.strip()
+
+    tpl_work = tmp_path / "_tpl"
+    tpl_work.mkdir()
+    _git(tpl_work, "init", "-b", "main")
+    _git(tpl_work, "config", "user.email", "test@example.invalid")
+    _git(tpl_work, "config", "user.name", "Test")
+    (tpl_work / "README.md").write_text("ok\n", encoding="utf-8")
+    _git(tpl_work, "add", "README.md")
+    _git(tpl_work, "commit", "-m", "init")
+
+    repos_root = tmp_path / "repos"
+    origins_root = tmp_path / "origins"
+    repos_root.mkdir()
+    origins_root.mkdir()
+
+    registry: dict[str, Path] = {}
+    commits_map: dict[str, tuple[str, str]] = {}
+    for name in sorted(sc.EXPECTED_REGISTRY_20_NAMES):
+        bare = origins_root / f"{name}.git"
+        _git(origins_root, "clone", "--bare", str(tpl_work), str(bare))
+        work = repos_root / name
+        _git(repos_root, "clone", str(bare), str(work))
+        _git(work, "config", "user.email", "test@example.invalid")
+        _git(work, "config", "user.name", "Test")
+        if name == "vault":
+            (work / "multi-repo-sync.md").write_text("# History\n", encoding="utf-8")
+            (work / "default" / ".codex").mkdir(parents=True)
+            (work / "default" / ".codex" / "config.toml").write_text("k = 'v1'\n", encoding="utf-8")
+            (work / "sub").mkdir()
+            (work / "sub" / "multi-repo-sync.md").write_text("# Nested\n", encoding="utf-8")
+            _git(work, "add", "multi-repo-sync.md", "default/.codex/config.toml", "sub/multi-repo-sync.md")
+            _git(work, "commit", "-m", "seed vault layout")
+        registry[name] = work
+        commits_map[name] = (_git(work, "rev-parse", "HEAD"), _git(work, "rev-parse", "HEAD^{tree}"))
+
+    log_rows = "\n".join(
+        f"{n} clean main {commits_map[n][0][:9]} msg -" for n in sorted(sc.EXPECTED_REGISTRY_20_NAMES)
+    )
+    rel_log_txt = (
+        "## Release 20261227160000 (2026-12-27 16:00:00)\n\n"
+        f"```text\nREPOSITORY STATUS BRANCH COMMIT MESSAGE TAGS\n{log_rows}\n```\n"
+    )
+    rel_log_file = tmp_path / "ext_release_log.md"
+    rel_log_file.write_text(rel_log_txt, encoding="utf-8")
+
+    vault_dir = registry["vault"]
+    root_log = vault_dir / "multi-repo-sync.md"
+    settings_file = vault_dir / "default" / ".codex" / "config.toml"
+    nested_tracked = vault_dir / "sub" / "multi-repo-sync.md"
+    nested_untracked = vault_dir / "nested" / "multi-repo-sync.md"
+    untracked_note = vault_dir / "notes" / "draft.md"
+
+    # 1. Cleanliness boundary: root log alone is allowed in final mode, rejected in strict mode;
+    #    modified settings file, tracked/untracked nested namesake, and untracked note all fail closed.
+    root_log.write_text("# History\n\n" + rel_log_txt, encoding="utf-8")
+    cand_log_ok = sc.verify_candidate_repositories(
+        registry,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=rel_log_txt,
+        allow_dirty_vault_log_only=True,
+    )
+    assert cand_log_ok["ok"] is True and cand_log_ok["errors"] == [], cand_log_ok["errors"]
+    cand_strict_fail = sc.verify_candidate_repositories(
+        registry,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=rel_log_txt,
+        allow_dirty_vault_log_only=False,
+    )
+    assert cand_strict_fail["ok"] is False
+    assert any("vault: dirty working tree" in e for e in cand_strict_fail["errors"])
+
+    # 1a. Tracked settings file modified alongside root log -> blocked
+    settings_file.write_text("k = 'v2'\n", encoding="utf-8")
+    cand_settings_and_log = sc.verify_candidate_repositories(
+        registry,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=rel_log_txt,
+        allow_dirty_vault_log_only=True,
+    )
+    assert cand_settings_and_log["ok"] is False
+    assert any("vault: dirty working tree" in e for e in cand_settings_and_log["errors"])
+
+    # 1b. Tracked settings file modified alone (root log clean) -> blocked
+    root_log.write_text("# History\n", encoding="utf-8")
+    cand_settings_only = sc.verify_candidate_repositories(
+        registry,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=rel_log_txt,
+        allow_dirty_vault_log_only=True,
+    )
+    assert cand_settings_only["ok"] is False
+    assert any("vault: dirty working tree" in e for e in cand_settings_only["errors"])
+    settings_file.write_text("k = 'v1'\n", encoding="utf-8")
+
+    # 1c. Tracked nested namesake sub/multi-repo-sync.md -> blocked (alone and alongside root log)
+    nested_tracked.write_text("# Nested changed\n", encoding="utf-8")
+    cand_nested_tracked = sc.verify_candidate_repositories(
+        registry,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=rel_log_txt,
+        allow_dirty_vault_log_only=True,
+    )
+    assert cand_nested_tracked["ok"] is False
+    assert any("vault: dirty working tree" in e for e in cand_nested_tracked["errors"])
+    nested_tracked.write_text("# Nested\n", encoding="utf-8")
+
+    # 1d. Untracked nested namesake nested/multi-repo-sync.md -> blocked
+    nested_untracked.parent.mkdir(parents=True, exist_ok=True)
+    nested_untracked.write_text("# Fake nested\n", encoding="utf-8")
+    try:
+        cand_nested_untracked = sc.verify_candidate_repositories(
+            registry,
+            recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+            release_log_text=rel_log_txt,
+            allow_dirty_vault_log_only=True,
+        )
+        assert cand_nested_untracked["ok"] is False
+        assert any("vault: dirty working tree" in e for e in cand_nested_untracked["errors"])
+    finally:
+        nested_untracked.unlink()
+        nested_untracked.parent.rmdir()
+
+    # 1e. Untracked note alongside permitted root log -> blocked
+    root_log.write_text("# History\n\n" + rel_log_txt, encoding="utf-8")
+    untracked_note.parent.mkdir(parents=True, exist_ok=True)
+    untracked_note.write_text("scratch note\n", encoding="utf-8")
+    try:
+        cand_note_and_log = sc.verify_candidate_repositories(
+            registry,
+            recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+            release_log_text=rel_log_txt,
+            allow_dirty_vault_log_only=True,
+        )
+        assert cand_note_and_log["ok"] is False
+        assert any("vault: dirty working tree" in e for e in cand_note_and_log["errors"])
+    finally:
+        untracked_note.unlink()
+        untracked_note.parent.rmdir()
+
+    # 2. Rehearsal attempt cannot satisfy final certification even with bound GREEN verdict
+    def _stub_stage(name: str, _log_dir: Path) -> dict[str, Any]:
+        is_full = name in sc._FULL_SCOPE_CERTIFYING_STAGES
+        return {
+            "name": name,
+            "ok": True,
+            "certifying": is_full,
+            "measured_scope": "full" if is_full else "core",
+            "parent_exit": 0,
+            "child_exit": 0,
+            "protected_deltas": 0,
+            "elapsed_s": 0.01,
+        }
+
+    ext_root = tmp_path / "ext_r4"
+    reh_dir = ext_root / "rehearsal_att"
+    rc_reh, rec_reh = sc.run_snapshot_check_orchestration(
+        repo_root=ROOT_DIR,
+        mode="rehearsal",
+        output_dir=reh_dir,
+        registry=registry,
+        stage_runner=_stub_stage,
+        expected_python=Path(sys.executable),
+        release_log_path=rel_log_file,
+        allow_dirty_vault_log_only=True,
+        run_bundle_drill=True,
+    )
+    assert rc_reh == 0 and rec_reh["ok"] is True, rec_reh["blocking_errors"]
+    reh_m = reh_dir / "snapshot_manifest.json"
+    reh_r = reh_dir / "snapshot_receipt.json"
+    reh_v = reh_dir / "independent_verdict.json"
+    rec_heads_15 = {n: commits_map[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    src_roots = list(registry.values())
+    sc.write_independent_verdict_artifact(
+        reh_v,
+        manifest_path=reh_m,
+        receipt_path=reh_r,
+        verdict="GREEN",
+        auditor_evidence_zid="20261227160100",
+        source_roots=src_roots,
+    )
+    ok_reh_self, errs_reh_self = sc.verify_detached_release_evidence(
+        reh_m, reh_r, current_candidate_heads=rec_heads_15, source_roots=src_roots,
+        expected_mode="rehearsal", verdict_path=reh_v,
+    )
+    assert ok_reh_self is True and errs_reh_self == [], errs_reh_self
+    ok_reh_as_final, errs_reh_as_final = sc.verify_detached_release_evidence(
+        reh_m, reh_r, current_candidate_heads=rec_heads_15, source_roots=src_roots,
+        expected_mode="final", verdict_path=reh_v,
+    )
+    assert ok_reh_as_final is False
+    assert any("mode mismatch" in e for e in errs_reh_as_final)
+    assert any("provisional" in e for e in errs_reh_as_final)
+
+    # 3. Mixed attempts (manifest A + receipt B, or manifest/receipt A + verdict B) fail closed
+    fin_a = ext_root / "final_a"
+    fin_b = ext_root / "final_b"
+    for att_dir, reason, zid in (
+        (fin_a, "first clean final attempt", "20261227160200"),
+        (fin_b, "second clean final attempt for mixed-attempt control", "20261227160300"),
+    ):
+        rc_f, rec_f = sc.run_snapshot_check_orchestration(
+            repo_root=ROOT_DIR,
+            mode="final",
+            output_dir=att_dir,
+            registry=registry,
+            stage_runner=_stub_stage,
+            expected_python=Path(sys.executable),
+            release_log_path=rel_log_file,
+            retry_reason=reason,
+            allow_dirty_vault_log_only=True,
+            run_bundle_drill=True,
+        )
+        assert rc_f == 0 and rec_f["ok"] is True, rec_f["blocking_errors"]
+        sc.write_independent_verdict_artifact(
+            att_dir / "independent_verdict.json",
+            manifest_path=att_dir / "snapshot_manifest.json",
+            receipt_path=att_dir / "snapshot_receipt.json",
+            verdict="GREEN",
+            auditor_evidence_zid=zid,
+            source_roots=src_roots,
+        )
+        ok_f, errs_f = sc.verify_detached_release_evidence(
+            att_dir / "snapshot_manifest.json",
+            att_dir / "snapshot_receipt.json",
+            current_candidate_heads=rec_heads_15,
+            source_roots=src_roots,
+            expected_mode="final",
+            verdict_path=att_dir / "independent_verdict.json",
+        )
+        assert ok_f is True and errs_f == [], errs_f
+
+    ok_mix_mr, errs_mix_mr = sc.verify_detached_release_evidence(
+        fin_a / "snapshot_manifest.json",
+        fin_b / "snapshot_receipt.json",
+        current_candidate_heads=rec_heads_15,
+        source_roots=src_roots,
+        expected_mode="final",
+        verdict_path=fin_b / "independent_verdict.json",
+    )
+    assert ok_mix_mr is False
+    assert any("manifest_sha256" in e for e in errs_mix_mr)
+    assert any("run_id" in e for e in errs_mix_mr)
+
+    ok_mix_v, errs_mix_v = sc.verify_detached_release_evidence(
+        fin_a / "snapshot_manifest.json",
+        fin_a / "snapshot_receipt.json",
+        current_candidate_heads=rec_heads_15,
+        source_roots=src_roots,
+        expected_mode="final",
+        verdict_path=fin_b / "independent_verdict.json",
+    )
+    assert ok_mix_v is False
+    assert any("receipt_sha256" in e for e in errs_mix_v)
+
+    # 4. Pre-tag drift in one repo (kardenwort-desk) invalidates candidate, detached evidence, & tag check
+    #    even while permitted root multi-repo-sync.md modification is active in vault.
+    desk_dir = registry["kardenwort-desk"]
+    (desk_dir / "harmless_note.txt").write_text("late change\n", encoding="utf-8")
+    _git(desk_dir, "add", "harmless_note.txt")
+    _git(desk_dir, "commit", "-m", "late desk commit before tag")
+    shifted_desk_c = _git(desk_dir, "rev-parse", "HEAD")
+    shifted_desk_t = _git(desk_dir, "rev-parse", "HEAD^{tree}")
+
+    cand_shifted = sc.verify_candidate_repositories(
+        registry,
+        recovery_members=list(sc.EXPECTED_RECOVERY_15_NAMES),
+        release_log_text=rel_log_txt,
+        allow_dirty_vault_log_only=True,
+    )
+    assert cand_shifted["ok"] is False
+    assert any("history-log predecessor drift for kardenwort-desk" in e for e in cand_shifted["errors"])
+
+    shifted_heads_15 = dict(rec_heads_15)
+    shifted_heads_15["kardenwort-desk"] = (shifted_desk_c, shifted_desk_t)
+    ok_drift, errs_drift = sc.verify_detached_release_evidence(
+        fin_a / "snapshot_manifest.json",
+        fin_a / "snapshot_receipt.json",
+        current_candidate_heads=shifted_heads_15,
+        source_roots=src_roots,
+        expected_mode="final",
+        verdict_path=fin_a / "independent_verdict.json",
+    )
+    assert ok_drift is False
+    assert any("desk_commit_sha" in e for e in errs_drift)
+    assert any("stale revision/tree for kardenwort-desk" in e for e in errs_drift)
+
+    # Tagging kardenwort-desk at the shifted commit instead of the approved commit fails closed
+    rec_paths_15 = {n: registry[n] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    approved_15 = {n: commits_map[n][0] for n in sc.EXPECTED_RECOVERY_15_NAMES}
+    drift_tag = "20261227-r4-drift-tag"
+    for n in sorted(sc.EXPECTED_RECOVERY_15_NAMES):
+        target_sha = shifted_desk_c if n == "kardenwort-desk" else approved_15[n]
+        _git(registry[n], "tag", "-a", drift_tag, target_sha, "-m", "r4 drift probe")
+    tag_res = sc.verify_coordinated_snapshot_tag(drift_tag, rec_paths_15, approved_15)
+    assert tag_res["ok"] is False and tag_res["members_matched"] == 14 and tag_res["step8_unlocked"] is False
+    assert any("kardenwort-desk" in line for line in tag_res["reconciliation_list"])
