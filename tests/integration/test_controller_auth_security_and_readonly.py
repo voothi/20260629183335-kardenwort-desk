@@ -8906,8 +8906,16 @@ function plain(val) {
   return JSON.parse(JSON.stringify(val));
 }
 
+const delSrc = fs.readFileSync('web/js/features/save-history-deletions.js', 'utf8');
 const src = fs.readFileSync('web/js/features/save-history.js', 'utf8');
+assert.strictEqual(/\.indexOf\(\s*(?:true|false)\s*\)/.test(src), false, 'No bool-array indexOf in save-history.js');
+assert.strictEqual(
+  /\.indexOf\(\s*(?:true|false)\s*\)/.test(delSrc),
+  false,
+  'No bool-array indexOf in save-history-deletions.js'
+);
 const ctx = { window: {} };
+vm.runInNewContext(delSrc, ctx);
 vm.runInNewContext(src, ctx);
 const sh = ctx.window.SaveHistory;
 assert.ok(sh && typeof sh.applySaveAcknowledgement === 'function', 'Missing window.SaveHistory API');
@@ -9436,7 +9444,110 @@ const ordUndoPlan = sh.planSaveBatch(deepFreeze([mixedPending[2]]));
 assert.strictEqual(ordUndoPlan.hasDeferred, false);
 assert.strictEqual(ordUndoPlan.batch.length, 1);
 
-process.stdout.write(JSON.stringify({ ok: true, checks: 10 }));
+// 11. Phase 5 remediation (CODE-724-C2 / SPEC-724-I2 / SEC-724-I1 / SEC-724-I2):
+//     strict SQLite vs TSV restore record shapes, per-record session_zid, & safe key cloning
+const c2Session = '20261227070501';
+const c2BadQualifiedCases = [
+  // SQLite record missing sentence_index / token_order
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ lemma: 'Heim', session_zid: c2Session }] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ sentence_index: 1, lemma: 'Heim', session_zid: c2Session }] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ sentence_index: [1], token_order: 0, lemma: 'Heim', session_zid: c2Session }] }],
+  // SQLite record with foreign session_zid inside matching top-level response
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'Heim', session_zid: '99999999999999' }] }],
+  // Legacy Haus echo missing coords or carrying foreign session_zid
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Haus',
+     restore: [{ lemma: 'Heim', session_zid: c2Session }] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Haus',
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'Heim', session_zid: '99999999999999' }] }],
+  // Malformed TSV records: empty values, missing row_id, negative row_id, non-string cell
+  [{ row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ values: [] }] }],
+  [{ row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ row_id: 0, values: [] }] }],
+  [{ row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ values: ['0', '1', 'Heim'] }] }],
+  [{ row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ row_id: -1, values: ['0', '1', 'Heim'] }] }],
+  [{ row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+     restore: [{ row_id: 0, values: ['0', 123, 'Heim'] }] }],
+];
+for (const badRows of c2BadQualifiedCases) {
+  assert.throws(
+    () => sh.applySaveAcknowledgement(
+      singleDelState,
+      singleDelSnap,
+      deepFreeze({ lemmaColName: 'WordSource', sessionZid: c2Session, deletedRows: badRows })
+    ),
+    /deletion|mismatch|count|ambiguous/i
+  );
+}
+// Unqualified Delete MUST reject empty {}, array [], blank SQLite lemma, foreign session_zid, & empty TSV values
+const c2BadUnqCases = [
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, restore: [{}] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, restore: [[]] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true,
+     restore: [{ sentence_index: 1, token_order: 0, lemma: '   ', session_zid: c2Session }] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true,
+     restore: [{ sentence_index: 1, token_order: 0, lemma: 'bei', session_zid: '99999999999999' }] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, restore: [{ values: [] }] }],
+  [{ column: '_delete', sentence_idx: 1, token_order: 0, value: true, restore: [{ row_id: 0, values: [] }] }],
+];
+for (const badUnq of c2BadUnqCases) {
+  assert.throws(
+    () => sh.applySaveAcknowledgement(
+      unqState,
+      unqSnap,
+      deepFreeze({ lemmaColName: 'WordSource', sessionZid: c2Session, deletedRows: badUnq })
+    ),
+    /deletion|mismatch|count|ambiguous/i
+  );
+}
+// Valid unqualified TSV record passes
+const unqTsvOk = sh.applySaveAcknowledgement(
+  unqState,
+  unqSnap,
+  deepFreeze({
+    lemmaColName: 'WordSource',
+    sessionZid: c2Session,
+    deletedRows: [{
+      row_id: 0, column: '_delete', sentence_idx: 1, token_order: 0, value: true,
+      restore: [{ row_id: 0, values: ['0', '1', 'bei', 'у', '1'] }],
+    }],
+  })
+);
+assert.strictEqual(unqTsvOk.acknowledgedValues['1:0:_delete'].delta.restore[0].values[2], 'bei');
+
+// SEC-724-I2: safe own-key cloning excludes __proto__/constructor/prototype on parsed JSON restore records
+const protoRec = JSON.parse(
+  '{"id":11,"sentence_index":1,"token_order":0,"lemma":"Heim","session_zid":"20261227070501",' +
+  '"__proto__":{"polluted":true},"constructor":"bad","prototype":"bad"}'
+);
+const protoRes = sh.applySaveAcknowledgement(
+  singleDelState,
+  singleDelSnap,
+  {
+    lemmaColName: 'WordSource',
+    sessionZid: c2Session,
+    deletedRows: [{
+      column: '_delete', sentence_idx: 1, token_order: 0, value: true, target_lemma: 'Heim',
+      restore: [protoRec],
+    }],
+  }
+);
+const clonedProto = protoRes.acknowledgedValues['1:0:heim:_delete'].delta.restore[0];
+assert.strictEqual(clonedProto.lemma, 'Heim');
+assert.strictEqual(Object.getPrototypeOf(clonedProto), Object.getPrototypeOf(protoRes));
+assert.strictEqual(clonedProto.polluted, undefined);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(clonedProto, '__proto__'), false);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(clonedProto, 'constructor'), false);
+assert.strictEqual(Object.prototype.hasOwnProperty.call(clonedProto, 'prototype'), false);
+assert.strictEqual(({}).polluted, undefined);
+
+process.stdout.write(JSON.stringify({ ok: true, checks: 11 }));
 """
     proc = subprocess.run(
         ["node", "-e", node_script],
@@ -9448,20 +9559,24 @@ process.stdout.write(JSON.stringify({ ok: true, checks: 10 }));
     )
     assert proc.returncode == 0, f"Node save-history contract failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
     parsed = json.loads(proc.stdout)
-    assert parsed == {"ok": True, "checks": 10}
+    assert parsed == {"ok": True, "checks": 11}
 
-    # Verify served web/index.html & offline kardenwort_desk.py load save-history.js once before app.js
+    # Verify served web/index.html & offline kardenwort_desk.py load both history scripts once before app.js
     index_html = (ROOT_DIR / "web" / "index.html").read_text(encoding="utf-8")
+    shd_tag = '<script src="/js/features/save-history-deletions.js"></script>'
     sh_tag = '<script src="/js/features/save-history.js"></script>'
     sm_tag = '<script src="/js/features/selection-membership.js"></script>'
     app_tag = '<script src="/js/app.js"></script>'
-    assert index_html.count(sh_tag) == 1, "Expected exactly one save-history.js script tag in web/index.html"
-    assert index_html.index(sm_tag) < index_html.index(sh_tag) < index_html.index(app_tag)
+    assert index_html.count(shd_tag) == 1, "Expected 1 save-history-deletions.js tag in web/index.html"
+    assert index_html.count(sh_tag) == 1, "Expected 1 save-history.js tag in web/index.html"
+    assert index_html.index(sm_tag) < index_html.index(shd_tag) < index_html.index(sh_tag) < index_html.index(app_tag)
 
     desk_src = (ROOT_DIR / "kardenwort_desk.py").read_text(encoding="utf-8")
+    assert desk_src.count('"features/save-history-deletions.js"') == 1
     assert desk_src.count('"features/save-history.js"') == 1
     assert (
         desk_src.index('"features/selection-membership.js"')
+        < desk_src.index('"features/save-history-deletions.js"')
         < desk_src.index('"features/save-history.js"')
         < desk_src.index('"app.js"')
     )

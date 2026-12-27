@@ -8809,7 +8809,7 @@
             if (!before) return;
             var matchedRows = findDeletionActionRows(action);
             if (matchedRows.length > 0) {
-                var allowedIds = {};
+                var allowedIds = Object.create(null);
                 matchedRows.forEach(function(r) {
                     getRowGroupIds(r).forEach(function(id) { allowedIds[String(id)] = true; });
                 });
@@ -9358,7 +9358,7 @@
             var plan = sh.applySaveAcknowledgement(
                 {acknowledgedValues: acknowledgedValues, historyStack: historyStack, historyIndex: historyIndex},
                 snapshot,
-                {lemmaColName: lemColName, deletedRows: response ? response.deleted_rows : undefined, receiptId: receiptId || ''}
+                {lemmaColName: lemColName, deletedRows: response ? response.deleted_rows : undefined, receiptId: receiptId || '', sessionZid: getSessionZid() || ''}
             );
             acknowledgedValues = plan.acknowledgedValues;
             historyStack = plan.historyStack;
@@ -10761,17 +10761,16 @@
                 updateRowStyles();
                 updateBidirectionalHighlights();
             }
-            return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
-                return persistPending(false, false, true);
-            }).then(function() {
+            var origin = {session: getSessionZid()};
+            return flushSavePhases(origin, !!unresolvedDeletionSave, false, true).then(function() {
                 if (window.isDirty()) return window.flushPendingSaves();
             });
         };
-        function flushSavePhases(origin, recoveringDeletion, explicitRecovery) {
+        function flushSavePhases(origin, recoveringDeletion, explicitRecovery, retainRejectedEdits) {
             if (recoveringDeletion || hasAnyPendingDeletionRestore()) {
                 return preferenceCommands.flush().then(function() {
                     assertCurrentSave(origin);
-                    return persistPending(false, explicitRecovery);
+                    return persistPending(false, explicitRecovery, retainRejectedEdits);
                 }).then(function() {
                     assertCurrentSave(origin);
                     return stateClient.flush();
@@ -10779,7 +10778,7 @@
             }
             return preferenceCommands.flush().then(function() { return stateClient.flush(); }).then(function() {
                 assertCurrentSave(origin);
-                return persistPending(false, explicitRecovery);
+                return persistPending(false, explicitRecovery, retainRejectedEdits);
             });
         }
 

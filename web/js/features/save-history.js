@@ -1,14 +1,22 @@
 /**
  * @file save-history.js
- * Pure, zero-DOM history transition owner for save acknowledgements,
- * NFC-normalized occurrence identity keys, rename rekeying, 1-to-1 deletion binding,
- * migration rule 2 legacy-echo recovery, and D4 split-batch planning.
+ * Pure, zero-DOM history transition facade for save acknowledgements,
+ * NFC-normalized occurrence identity keys, rename rekeying, and delegation to
+ * window.SaveHistoryDeletions for 1-to-1 deletion binding and D4 split-batch planning.
  */
 (function () {
     'use strict';
 
     var _SAVE_HIST_HAS_OWN = Object.prototype.hasOwnProperty;
     var _SAVE_HIST_COORD_RE = /^[0-9]+:[0-9]+$/;
+
+    function saveHistRequireDeletions() {
+        var mod = window.SaveHistoryDeletions;
+        if (!mod || typeof mod.bindDeletionResults !== 'function' || typeof mod.planSaveBatch !== 'function') {
+            throw new Error('SaveHistoryDeletions module is required');
+        }
+        return mod;
+    }
 
     function saveHistNormalizeLemma(raw) {
         if (raw == null) return '';
@@ -20,7 +28,7 @@
     function saveHistIsLemmaColumn(colName, lemmaColName) {
         var low = saveHistNormalizeLemma(colName);
         var cfg = saveHistNormalizeLemma(lemmaColName || 'WordSource');
-        return Boolean(low) && [cfg, 'wordsource', 'lemma'].indexOf(low) !== -1;
+        return Boolean(low) && (low === cfg || low === 'wordsource' || low === 'lemma');
     }
 
     function saveHistDeltaKey(delta) {
@@ -250,99 +258,11 @@
         return Object.assign({}, act);
     }
 
-    function saveHistRestoreRecMatches(rec, delta, expectedNorm, requireLemma) {
-        if (Object(rec) !== rec) return false;
-        var rS = rec.sentence_index == null ? delta.sentence_idx : rec.sentence_index;
-        var rT = rec.token_order == null ? delta.token_order : rec.token_order;
-        if ([rS, rT].join(':') !== [delta.sentence_idx, delta.token_order].join(':')) return false;
-        if (!expectedNorm) return true;
-        if (rec.lemma == null) return [!requireLemma, Array.isArray(rec.values)].indexOf(false) === -1;
-        return saveHistNormalizeLemma(rec.lemma) === expectedNorm;
-    }
-
-    function saveHistRestoreArrayValid(delta, restore, expectedNorm, legacyEcho) {
-        if (!Array.isArray(restore)) return false;
-        if (delta.value === false) return restore.length === 0;
-        var badLen = legacyEcho ? restore.length !== 1 : restore.length === 0;
-        if (badLen) return false;
-        for (var i = 0; i < restore.length; i++) {
-            if (!saveHistRestoreRecMatches(restore[i], delta, expectedNorm, legacyEcho)) return false;
-        }
-        return true;
-    }
-
-    function saveHistDeletionItemMatches(delta, item, rename) {
-        if (Object(item) !== item) return false;
-        var rawRow = [item.row_id].join('');
-        var itemRow = rawRow === '' ? delta.row_id : rawRow;
-        var expSig = ['_delete', typeof delta.value, delta.value, delta.sentence_idx, delta.token_order, delta.row_id].join('\x00');
-        var itemCol = item.column === undefined ? '_delete' : item.column;
-        var itemSig = [itemCol, typeof item.value, item.value, item.sentence_idx, item.token_order, itemRow].join('\x00');
-        if (itemSig !== expSig) return false;
-        var origNorm = saveHistNormalizeLemma(delta.target_lemma);
-        var expNorm = rename ? rename.toNorm : origNorm;
-        var itemNorm = saveHistNormalizeLemma(item.target_lemma);
-        var legacyEcho = [delta.value === true, origNorm !== '', expNorm !== origNorm, itemNorm === origNorm].indexOf(false) === -1;
-        if ([itemNorm === expNorm, legacyEcho].indexOf(true) === -1) return false;
-        return saveHistRestoreArrayValid(delta, item.restore, expNorm, legacyEcho);
-    }
-
-    function saveHistMatchDeletionPairs(delDeltas, returned, renames) {
-        var used = Object.create(null);
-        var pairs = [];
-        for (var i = 0; i < delDeltas.length; i++) {
-            var delta = delDeltas[i];
-            var rename = renames[saveHistOccIdentity(delta.sentence_idx, delta.token_order, delta.target_lemma, delta.row_id)];
-            var matchIdx = -1;
-            for (var j = 0; j < returned.length; j++) {
-                if (!saveHistDeletionItemMatches(delta, returned[j], rename)) continue;
-                if (matchIdx !== -1 || used[j]) throw new Error('Ambiguous or duplicate deletion acknowledgement item');
-                matchIdx = j;
-            }
-            if (matchIdx === -1) throw new Error('Deletion acknowledgement item mismatch');
-            used[matchIdx] = true;
-            pairs.push({ delta: delta, item: returned[matchIdx], rename: rename });
-        }
-        return pairs;
-    }
-
-    function saveHistAttachDeletionPair(nextAck, pair, receiptId) {
-        var target = pair.rename ? Object.assign({}, pair.delta, { target_lemma: pair.rename.toDisplay }) : pair.delta;
-        var key = saveHistDeltaKey(target);
-        if (!_SAVE_HIST_HAS_OWN.call(nextAck, key)) {
-            throw new Error('Missing history baseline for deletion acknowledgement');
-        }
-        var desc = nextAck[key].delta;
-        delete desc.restore_receipt;
-        delete desc.restore;
-        if (pair.delta.value !== true) return;
-        if (receiptId) {
-            desc.restore_receipt = receiptId;
-            return;
-        }
-        var cloned = [];
-        for (var i = 0; i < pair.item.restore.length; i++) {
-            cloned.push(Object.assign({}, pair.item.restore[i]));
-        }
-        desc.restore = cloned;
-    }
-
-    function saveHistBindDeletionResults(snapshot, renames, nextAck, options) {
-        var delDeltas = [];
-        for (var i = 0; i < snapshot.length; i++) {
-            if (Object(snapshot[i]).column === '_delete') delDeltas.push(snapshot[i]);
-        }
-        var retLen = Array.isArray(options.deletedRows) ? options.deletedRows.length : 0;
-        if (retLen !== delDeltas.length) {
-            throw new Error('Deletion acknowledgement count mismatch');
-        }
-        if (delDeltas.length === 0) return;
-        var pairs = saveHistMatchDeletionPairs(delDeltas, options.deletedRows, renames);
-        var receiptId = [options.receiptId].join('');
-        for (var p = 0; p < pairs.length; p++) {
-            saveHistAttachDeletionPair(nextAck, pairs[p], receiptId);
-        }
-    }
+    var _SAVE_HIST_HELPERS = {
+        normalizeLemma: saveHistNormalizeLemma,
+        deltaIdentity: saveHistDeltaKey,
+        occIdentity: saveHistOccIdentity
+    };
 
     function saveHistApplyAcknowledgement(state, snapshot, options) {
         if (Object(state) !== state || !Array.isArray(snapshot)) {
@@ -355,7 +275,7 @@
         var submitted = saveHistIndexSubmitted(snapshot);
         saveHistValidateRenameTargets(renames, saveHistCollectOccupiedOccs(ack, stack));
         var nextAck = saveHistBuildNextAcknowledged(ack, submitted, renames);
-        saveHistBindDeletionResults(snapshot, renames, nextAck, opts);
+        saveHistRequireDeletions().bindDeletionResults(snapshot, renames, nextAck, opts, _SAVE_HIST_HELPERS);
         var nextStack = [];
         for (var i = 0; i < stack.length; i++) {
             nextStack.push(saveHistRetargetAction(stack[i], renames));
@@ -379,49 +299,8 @@
         return _SAVE_HIST_HAS_OWN.call(ack, key) && ack[key].current !== ack[key].value;
     }
 
-    function saveHistCollectRestoring(list) {
-        var occs = Object.create(null);
-        var coords = Object.create(null);
-        for (var i = 0; i < list.length; i++) {
-            var d = Object(list[i]);
-            if ([d.column, d.value].join(':') !== '_delete:false') continue;
-            var s = d.target_sentence_idx == null ? d.sentence_idx : d.target_sentence_idx;
-            occs[saveHistOccIdentity(s, d.token_order, d.target_lemma, d.row_id)] = true;
-            var coordKey = String(s) + ':' + String(d.token_order);
-            if (!saveHistNormalizeLemma(d.target_lemma) && _SAVE_HIST_COORD_RE.test(coordKey)) {
-                coords[coordKey] = true;
-            }
-        }
-        return { occs: occs, coords: coords };
-    }
-
     function saveHistPlanSaveBatch(allDeltas, onlyOccs) {
-        var list = Array.isArray(allDeltas) ? allDeltas : [];
-        var rest = saveHistCollectRestoring(list);
-        var batch = [];
-        var deferred = [];
-        var deferredOccs = Object.create(null);
-        for (var i = 0; i < list.length; i++) {
-            var d = list[i];
-            if (Object(d) !== d) continue;
-            var s = d.target_sentence_idx == null ? d.sentence_idx : d.target_sentence_idx;
-            var occ = saveHistOccIdentity(s, d.token_order, d.target_lemma, d.row_id);
-            if ([Boolean(onlyOccs), !Object(onlyOccs)[occ]].indexOf(false) === -1) continue;
-            var matchesRest = [Boolean(rest.occs[occ]), Boolean(rest.coords[String(s) + ':' + String(d.token_order)])].indexOf(true) !== -1;
-            var blocked = [d.column !== '_delete', matchesRest].indexOf(false) === -1;
-            if (blocked) {
-                deferred.push(d);
-                deferredOccs[occ] = true;
-            } else {
-                batch.push(d);
-            }
-        }
-        return {
-            batch: batch,
-            deferred: deferred,
-            deferredOccs: deferredOccs,
-            hasDeferred: deferred.length > 0
-        };
+        return saveHistRequireDeletions().planSaveBatch(allDeltas, onlyOccs, _SAVE_HIST_HELPERS);
     }
 
     window.SaveHistory = {

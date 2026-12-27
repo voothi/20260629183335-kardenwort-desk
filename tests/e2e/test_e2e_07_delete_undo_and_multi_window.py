@@ -1485,7 +1485,7 @@ def test_e2e_07_step724_r2b_r2c_lost_reply_receipt_recovery_legacy_echo_and_malf
     r2b_words = sorted(e2e_world.get_words(zid_r2b), key=lambda w: w["sentence_index"])
     assert r2b_words[0]["id"] == orig_id_r2b and r2b_words[0]["lemma"] == "Heim" and r2b_words[0]["selected"] == 1
 
-    # --- Part 2 (R2c): Malformed HTTP 200 after real commit keeps unresolvedDeletionSave for receipt recovery ---
+    # --- Part 2 (R2c + CODE-724-C2): Malformed HTTP 200 variants after real commit keep receipt recovery ---
     zid_mal = e2e_world.seed_two_sentence_session("20261227070504")
     e2e_world.open_desk(e2e_page, zid_mal)
     e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
@@ -1497,13 +1497,24 @@ def test_e2e_07_step724_r2b_r2c_lost_reply_receipt_recovery_legacy_echo_and_malf
     def _commit_then_malformed_200(route) -> None:
         resp = route.fetch()
         assert resp.status == 200
-        # Omit deleted_rows item after genuine SQLite commit
+        # Return top-level matching session_zid, but foreign rec.session_zid & missing coords (CODE-724-C2)
         route.fulfill(
             status=200,
             content_type="application/json",
             body=json.dumps({
                 "status": "success",
-                "data": {"status": "success", "session_zid": zid_mal, "deleted_rows": []},
+                "data": {
+                    "status": "success",
+                    "session_zid": zid_mal,
+                    "deleted_rows": [{
+                        "column": "_delete",
+                        "sentence_idx": 1,
+                        "token_order": 0,
+                        "value": True,
+                        "target_lemma": "Heim",
+                        "restore": [{"lemma": "Heim", "session_zid": "99999999999999"}],
+                    }],
+                },
             }),
         )
 
@@ -1535,6 +1546,35 @@ def test_e2e_07_step724_r2b_r2c_lost_reply_receipt_recovery_legacy_echo_and_malf
         save_btn.click()
     e2e_page.wait_for_function("() => window.isDirty() === false")
     assert sorted(e2e_world.get_words(zid_mal), key=lambda w: w["sentence_index"])[0]["lemma"] == "Heim"
+
+    # Also verify empty deleted_rows: [] on malformed HTTP 200 retains unresolvedDeletionSave
+    _step724_edit_cell(e2e_page, row_mal.get_by_test_id("kw-cell-lemma"), "Haus")
+    delete_btn.click()
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (
+            route.fetch(),
+            route.fulfill(
+                status=200,
+                content_type="application/json",
+                body=json.dumps({
+                    "status": "success",
+                    "data": {"status": "success", "session_zid": zid_mal, "deleted_rows": []},
+                }),
+            ),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+            save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+    with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
 
     # --- Part 3 (R2c Migration Rule 2): Legacy Haus echo + 4 negative binding/count/spelling variants ---
     zid_leg = e2e_world.seed_two_sentence_session("20261227070505")
@@ -1831,6 +1871,162 @@ def test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_hel
     e2e_page.wait_for_function("() => window.isDirty() === false")
     w_held_final = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
     assert w_held_final[0]["id"] == orig_id and w_held_final[0]["lemma"] == "Heim" and w_held_final[0]["selected"] == 1
+
+    # --- Part 5 (CODE-724-C1): flushPendingSaves() orders /session/save before /api/v1/client-view & awaits focus ---
+    # 5a: Post-restore focus write MUST be awaited before flushPendingSaves() resolves
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Haus")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    # Re-focus the source token AFTER cell edit (toggle off then on if row0 is already selected)
+    haus_tok = e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first
+    haus_tok.click()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/api/v1/client-view") and r.status == 200):
+        haus_tok.click()
+    e2e_page.wait_for_function("() => window.AppState && window.AppState.activeTokenSelections.length > 0")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/api/v1/client-view") and r.status == 200):
+        delete_btn.click()
+    expect(row0).to_be_hidden()
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    e2e_page.keyboard.press("Control+z")
+    expect(row0).to_be_visible()
+    e2e_page.wait_for_function("() => window.AppState && window.AppState.activeTokenSelections.length > 0")
+
+    e2e_page.evaluate(
+        """() => {
+            window.__origFetch724C1 = window.fetch;
+            window.__c1Events = [];
+            window.__c1ViewSeen = false;
+            window.__c1ViewRelease = null;
+            window.__c1FlushDone = false;
+            window.fetch = function(url, opts) {
+                const u = String(url);
+                if (u.endsWith('/session/save')) {
+                    const body = JSON.parse((opts && opts.body) || '{}');
+                    const tag = (body.deltas || []).map(d => d.column + '=' + d.value).join(',');
+                    window.__c1Events.push('save:' + tag);
+                    return window.__origFetch724C1.apply(this, arguments);
+                }
+                if (u.endsWith('/api/v1/client-view')) {
+                    window.__c1Events.push('client-view');
+                    return window.__origFetch724C1.apply(this, arguments).then((realResp) => {
+                        window.__c1ViewSeen = true;
+                        return new Promise((resolve) => {
+                            window.__c1ViewRelease = () => resolve(realResp);
+                        });
+                    });
+                }
+                return window.__origFetch724C1.apply(this, arguments);
+            };
+            window.flushPendingSaves().then(() => { window.__c1FlushDone = true; });
+        }"""
+    )
+    try:
+        e2e_page.wait_for_function("() => window.__c1ViewSeen === true")
+        c1_mid = e2e_page.evaluate("() => ({events: window.__c1Events, flushDone: window.__c1FlushDone})")
+        assert "save:_delete=false" in c1_mid["events"] and "client-view" in c1_mid["events"], c1_mid
+        assert c1_mid["events"].index("save:_delete=false") < c1_mid["events"].index("client-view"), c1_mid
+        assert c1_mid["flushDone"] is False, f"flushPendingSaves resolved before post-restore client-view: {c1_mid}"
+        e2e_page.evaluate("() => window.__c1ViewRelease()")
+        e2e_page.wait_for_function("() => window.__c1FlushDone === true")
+    finally:
+        e2e_page.evaluate(
+            "() => { if (window.__c1ViewRelease) window.__c1ViewRelease(); "
+            "if (window.__origFetch724C1) window.fetch = window.__origFetch724C1; }"
+        )
+
+    # 5b: Failed prior client-view MUST NOT flush ahead of /session/save restore during flushPendingSaves()
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Haus")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    _rename_and_delete_save()
+    e2e_page.route(
+        "**/api/v1/client-view",
+        lambda route: route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"status": "error", "error_code": "VIEW_DOWN"}),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/api/v1/client-view") and r.status == 500):
+            e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    finally:
+        e2e_page.unroute("**/api/v1/client-view")
+
+    e2e_page.keyboard.press("Control+z")
+    c1b_events: list[str] = []
+
+    def _track_c1b_view(route) -> None:
+        c1b_events.append("client-view")
+        route.continue_()
+
+    def _track_c1b_save(route) -> None:
+        body = route.request.post_data_json or {}
+        c1b_events.append(
+            "save:" + ",".join(f"{d.get('column')}={d.get('value')}" for d in (body.get("deltas") or []))
+        )
+        route.continue_()
+
+    e2e_page.route("**/api/v1/client-view", _track_c1b_view)
+    e2e_page.route("**/session/save", _track_c1b_save)
+    try:
+        e2e_world.flush_pending_saves(e2e_page)
+    finally:
+        e2e_page.unroute("**/api/v1/client-view")
+        e2e_page.unroute("**/session/save")
+
+    assert "save:_delete=False" in c1b_events and "client-view" in c1b_events, c1b_events
+    assert c1b_events.index("save:_delete=False") < c1b_events.index("client-view"), c1b_events
+
+    # 5c: Under unresolvedDeletionSave + failed client-view, flushPendingSaves() rejects WITHOUT flushing client-view
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Haus")
+    with e2e_page.expect_response(lambda r: r.url.endswith("/session/save") and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
+    _step724_edit_cell(e2e_page, row0.get_by_test_id("kw-cell-lemma"), "Heim")
+    delete_btn.click()
+    e2e_page.route("**/session/save", lambda route: (route.fetch(), route.abort("failed")))
+    try:
+        save_btn.click()
+        e2e_page.wait_for_function(
+            "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+        )
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    e2e_page.route(
+        "**/api/v1/client-view",
+        lambda route: route.fulfill(
+            status=500,
+            content_type="application/json",
+            body=json.dumps({"status": "error", "error_code": "VIEW_DOWN"}),
+        ),
+    )
+    try:
+        with e2e_page.expect_response(lambda r: r.url.endswith("/api/v1/client-view") and r.status == 500):
+            e2e_page.get_by_test_id("kw-tab-chip-1").click()
+    finally:
+        e2e_page.unroute("**/api/v1/client-view")
+
+    c1c_view_hits: list[str] = []
+    e2e_page.route("**/api/v1/client-view", lambda r: (c1c_view_hits.append(r.url), r.continue_()))
+    try:
+        c1c_err = e2e_page.evaluate(
+            "() => window.flushPendingSaves().then(() => null, (e) => String(e && e.message || e))"
+        )
+    finally:
+        e2e_page.unroute("**/api/v1/client-view")
+    assert c1c_err and "unresolved" in c1c_err.lower(), c1c_err
+    assert c1c_view_hits == [], f"flushPendingSaves flushed client-view under unresolvedDeletionSave: {c1c_view_hits}"
+    with e2e_page.expect_response(lambda r: "/session/save-receipt" in r.url and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function("() => window.isDirty() === false")
 
 
 def test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window(
