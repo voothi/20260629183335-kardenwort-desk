@@ -432,6 +432,15 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_initialize_controller",
         "_controller_cleanup",
         "_controller_runtime",
+        "start",
+        "start_background",
+        "_background_startup_loop",
+        "_spawn_services_parallel",
+        "_spawn_service_worker",
+        "_take_stop_threads",
+        "_begin_stop",
+        "_finish_stop",
+        "_join_startup",
         "_start_monitor",
         "_supervision_loop",
         "_supervise_service",
@@ -515,6 +524,9 @@ GOVERNED_SHELL_SLICES: dict[str, frozenset[str]] = {
         "_first_body_or_qs_value",
         "_parse_render_identity",
         "_parse_tag_identity",
+    }),
+    "kardenwort_controller_lifetime.py": frozenset({
+        "server_bind",
     }),
     "scripts/run_quality_gate.py": frozenset({
         "_validate_report_keys_and_version",
@@ -4775,3 +4787,180 @@ def test_step723_phase6_transfer_version_dispatch_only_in_named_helpers(
         ast.parse(clean_dispatch), label="kardenwort_tsv_contracts.py"
     ) == []
     assert _scan_admin_js_bare_exact_v3_violations(clean_js, label="clean_admin.js") == []
+
+
+_CONTROLLER_STARTUP_NEW_HELPERS: dict[str, tuple[str, ...]] = {
+    "kardenwort_controller.py": (
+        "start_background",
+        "_background_startup_loop",
+        "_spawn_services_parallel",
+        "_spawn_service_worker",
+        "_join_startup",
+        "_take_stop_threads",
+        "_begin_stop",
+        "_stop_services",
+        "stop",
+        "run_controller",
+        "_initialize_controller",
+    ),
+    "kardenwort_controller_lifetime.py": (
+        "server_bind",
+    ),
+}
+
+
+def _is_supervisor_method_call(node: ast.AST, method_name: str) -> bool:
+    if not isinstance(node, ast.Call) or not isinstance(node.func, ast.Attribute):
+        return False
+    if node.func.attr != method_name:
+        return False
+    receiver = node.func.value
+    if isinstance(receiver, ast.Name) and receiver.id == "supervisor":
+        return True
+    return isinstance(receiver, ast.Attribute) and receiver.attr == "supervisor"
+
+
+def _scan_controller_startup_supervision_violations(tree: ast.AST, *, label: str) -> list[str]:
+    funcs = dict(_iter_qualified_functions(tree))
+    violations: list[str] = []
+    for required_fn in ("_initialize_controller", "run_controller"):
+        if required_fn not in funcs:
+            violations.append(f"{label}: missing expected function '{required_fn}'")
+    if violations:
+        return violations
+
+    for fn_name in ("_initialize_controller", "run_controller"):
+        for node in ast.walk(funcs[fn_name]):
+            if _is_supervisor_method_call(node, "start"):
+                violations.append(
+                    f"{label}:{fn_name}:{getattr(node, 'lineno', 0)}: "
+                    "forbidden synchronous supervisor.start() during controller startup"
+                )
+
+    run_fn = funcs["run_controller"]
+    bg_lines = [
+        getattr(n, "lineno", 0)
+        for n in ast.walk(run_fn)
+        if _is_supervisor_method_call(n, "start_background")
+    ]
+    serve_lines = [
+        getattr(n, "lineno", 0)
+        for n in ast.walk(run_fn)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "serve_forever"
+    ]
+    if not bg_lines:
+        violations.append(f"{label}:run_controller: missing supervisor.start_background() call")
+    if not serve_lines:
+        violations.append(f"{label}:run_controller: missing server.serve_forever() call")
+    if bg_lines and serve_lines and min(bg_lines) >= min(serve_lines):
+        violations.append(f"{label}:run_controller: start_background() must be invoked before serve_forever()")
+    return violations
+
+
+def _scan_server_bind_getfqdn_violations(tree: ast.AST, *, label: str) -> list[str]:
+    funcs = dict(_iter_qualified_functions(tree))
+    bind_fn = funcs.get("ControllerHTTPServer.server_bind")
+    if bind_fn is None:
+        return [f"{label}: missing ControllerHTTPServer.server_bind override"]
+    violations: list[str] = []
+    for node in ast.walk(bind_fn):
+        if not isinstance(node, ast.Call):
+            continue
+        is_direct = isinstance(node.func, ast.Name) and node.func.id == "getfqdn"
+        is_attr = isinstance(node.func, ast.Attribute) and node.func.attr == "getfqdn"
+        if is_direct or is_attr:
+            violations.append(
+                f"{label}:ControllerHTTPServer.server_bind:{getattr(node, 'lineno', 0)}: "
+                "forbidden reverse-DNS getfqdn() call in loopback server_bind"
+            )
+    return violations
+
+
+def test_controller_startup_nonblocking_supervision_and_helper_bounds(
+    ast_cache: AstParseCache,
+    repo_root: Path,
+) -> None:
+    """Ratchet: Non-blocking controller startup, loopback server_bind, and CC <= 7 / LOC <= 50 helper bounds."""
+    ctrl_tree = ast_cache.parse(repo_root / "kardenwort_controller.py")
+    life_tree = ast_cache.parse(repo_root / "kardenwort_controller_lifetime.py")
+
+    violations = _scan_controller_startup_supervision_violations(ctrl_tree, label="kardenwort_controller.py")
+    violations.extend(_scan_server_bind_getfqdn_violations(life_tree, label="kardenwort_controller_lifetime.py"))
+
+    for filename, helper_names in _CONTROLLER_STARTUP_NEW_HELPERS.items():
+        tree = ast_cache.parse(repo_root / filename)
+        by_name = {fn.name: fn for fn in _module_functions(tree)}
+        for name in helper_names:
+            fn = by_name.get(name)
+            if fn is None:
+                violations.append(f"{filename}: missing governed helper '{name}'")
+                continue
+            cc = _cyclomatic_complexity(fn)
+            loc = (fn.end_lineno or fn.lineno) - fn.lineno + 1
+            if cc > 7:
+                violations.append(f"{filename}:{name}: CC={cc} exceeds ceiling 7")
+            if loc > 50:
+                violations.append(f"{filename}:{name}: LOC={loc} exceeds ceiling 50")
+
+    assert not violations, format_violation(
+        rule=(
+            "Controller startup MUST use start_background() without synchronous supervisor.start(), "
+            "ControllerHTTPServer.server_bind() MUST bypass getfqdn(), and all governed helpers MUST stay "
+            "within CC <= 7 and <= 50 LOC."
+        ),
+        because=f"Found {len(violations)} violation(s): {violations}",
+        fix="Keep sidecar startup asynchronous via start_background() and decompose any oversized helper.",
+    )
+
+    # Synthetic negative controls proving regressions are caught deterministically
+    bad_init_src = (
+        "def _initialize_controller(server):\n"
+        "    server.supervisor.start()\n"
+        "def run_controller():\n"
+        "    server.supervisor.start_background()\n"
+        "    server.serve_forever()\n"
+    )
+    bad_run_src = (
+        "def _initialize_controller(server):\n"
+        "    pass\n"
+        "def run_controller():\n"
+        "    server.supervisor.start()\n"
+        "    server.serve_forever()\n"
+    )
+    bad_order_src = (
+        "def _initialize_controller(server):\n"
+        "    pass\n"
+        "def run_controller():\n"
+        "    server.serve_forever()\n"
+        "    server.supervisor.start_background()\n"
+    )
+    for case_name, src in (
+        ("sync_in_init", bad_init_src),
+        ("sync_in_run", bad_run_src),
+        ("bg_after_serve", bad_order_src),
+    ):
+        assert _scan_controller_startup_supervision_violations(ast.parse(src), label=case_name), (
+            f"Synthetic violation '{case_name}' was not caught!"
+        )
+
+    bad_bind_src = (
+        "class ControllerHTTPServer:\n"
+        "    def server_bind(self):\n"
+        "        self.server_name = socket.getfqdn(host)\n"
+    )
+    assert _scan_server_bind_getfqdn_violations(ast.parse(bad_bind_src), label="bad_bind")
+
+    clean_ctrl_src = (
+        "def _initialize_controller(server):\n"
+        "    server.supervisor = ProcessSupervisor()\n"
+        "def run_controller():\n"
+        "    server.supervisor.start_background()\n"
+        "    server.serve_forever()\n"
+    )
+    clean_bind_src = (
+        "class ControllerHTTPServer:\n"
+        "    def server_bind(self):\n"
+        "        self.server_name = str(host)\n"
+    )
+    assert _scan_controller_startup_supervision_violations(ast.parse(clean_ctrl_src), label="clean") == []
+    assert _scan_server_bind_getfqdn_violations(ast.parse(clean_bind_src), label="clean_bind") == []

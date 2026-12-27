@@ -1126,6 +1126,7 @@ def _format_http_host(host: str) -> str:
 class SidecarService:
     def __init__(self, name: str, port: int, launch_cmd: List[str], cwd: Optional[Path] = None, health_path: str = "/health", host: str = "127.0.0.1"):
         self._lock = threading.RLock()
+        self._spawn_lock = threading.Lock()
         self.name = name
         self.host = host
         self.port = port
@@ -1343,6 +1344,8 @@ class ProcessSupervisor:
         self._monitor_stop = threading.Event()
         self._monitor_error = None
         self._monitor_thread: Optional[threading.Thread] = None
+        self._startup_error: Optional[BaseException] = None
+        self._startup_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._state_cond = threading.Condition(self._state_lock)
@@ -1506,7 +1509,7 @@ class ProcessSupervisor:
         generation: Optional[int] = None,
         stop_event: Optional[threading.Event] = None,
     ) -> bool:
-        with self._lock:
+        with service._spawn_lock:
             active_event = self._active_stop_event(stop_event)
             if self._is_generation_cancelled(generation, active_event):
                 return False
@@ -1620,6 +1623,80 @@ class ProcessSupervisor:
             self._abort_failed_start(generation)
             raise
 
+    def start_background(self) -> Optional[threading.Thread]:
+        if not self.enabled:
+            logger.info("Process supervisor is disabled.")
+            return None
+        generation, stop_event = self._begin_start_generation()
+        logger.info("Starting ProcessSupervisor sidecar services in background...")
+        try:
+            with self._state_lock:
+                if self._generation != generation or stop_event.is_set():
+                    return None
+                self._startup_error = None
+                thread = threading.Thread(
+                    target=self._background_startup_loop,
+                    args=(generation, stop_event),
+                    name="SupervisorStartup",
+                    daemon=False,
+                )
+                thread.start()
+                self._startup_thread = thread
+                return thread
+        except BaseException:
+            self._abort_failed_start(generation)
+            raise
+
+    def _background_startup_loop(self, generation: int, stop_event: threading.Event) -> None:
+        try:
+            self._spawn_services_parallel(generation, stop_event)
+            if not self._is_generation_cancelled(generation, stop_event):
+                self._start_monitor(generation=generation, stop_event=stop_event)
+        except BaseException as error:
+            self._startup_error = error
+            self._abort_failed_start(generation)
+
+    def _spawn_services_parallel(self, generation: int, stop_event: threading.Event) -> None:
+        services = list(self.services.values())
+        if not services:
+            return
+        errors: List[BaseException] = []
+        errors_lock = threading.Lock()
+        workers: List[threading.Thread] = []
+        try:
+            for svc in services:
+                if self._is_generation_cancelled(generation, stop_event):
+                    break
+                worker = threading.Thread(
+                    target=self._spawn_service_worker,
+                    args=(svc, generation, stop_event, errors, errors_lock),
+                    name=f"SidecarSpawn-{svc.name}",
+                    daemon=False,
+                )
+                worker.start()
+                workers.append(worker)
+        finally:
+            for worker in workers:
+                worker.join()
+        if errors:
+            raise BaseExceptionGroup('Parallel sidecar startup failed', errors)
+
+    def _spawn_service_worker(
+        self,
+        service: SidecarService,
+        generation: int,
+        stop_event: threading.Event,
+        errors: List[BaseException],
+        errors_lock: threading.Lock,
+    ) -> None:
+        try:
+            if self._is_generation_cancelled(generation, stop_event):
+                return
+            self.spawn_service(service, generation=generation, stop_event=stop_event)
+        except BaseException as error:
+            with errors_lock:
+                errors.append(error)
+
     def _claim_started_monitor(
         self,
         generation: int,
@@ -1713,21 +1790,36 @@ class ProcessSupervisor:
             svc.increment_restart()
             self.spawn_service(svc, generation=generation, stop_event=stop_event)
 
-    def _begin_stop(self) -> Tuple[bool, Optional[threading.Thread]]:
+    def _take_stop_threads(self) -> Tuple[Optional[threading.Thread], Optional[threading.Thread]]:
+        return self._startup_thread, self._monitor_thread
+
+    def _begin_stop(self) -> Tuple[bool, Optional[threading.Thread], Optional[threading.Thread]]:
         with self._state_cond:
             while self._state == _SupervisorState.STOPPING:
                 self._state_cond.wait()
             if self._state == _SupervisorState.STOPPED:
-                return False, None
+                return False, None, None
             self._generation += 1
             self._monitor_stop.set()
             self._state = _SupervisorState.STOPPING
-            return True, self._monitor_thread
+            startup_thread, monitor_thread = self._take_stop_threads()
+            return True, startup_thread, monitor_thread
 
     def _finish_stop(self, errors: List[BaseException]) -> None:
         with self._state_cond:
             self._state = _SupervisorState.STOP_FAILED if errors else _SupervisorState.STOPPED
             self._state_cond.notify_all()
+
+    def _join_startup(self, startup_thread: Optional[threading.Thread] = None) -> None:
+        thread = self._startup_thread if startup_thread is None else startup_thread
+        if thread is not None:
+            thread.join(5)
+            if thread.is_alive():
+                raise TimeoutError('Supervisor startup worker did not terminate')
+        if self._startup_error is not None:
+            error = self._startup_error
+            self._startup_error = None
+            raise error
 
     def _join_monitor(self, monitor_thread: Optional[threading.Thread] = None):
         thread = self._monitor_thread if monitor_thread is None else monitor_thread
@@ -1739,20 +1831,25 @@ class ProcessSupervisor:
             raise self._monitor_error
 
     def _stop_services(self):
-        with self._lock:
-            processes = [proc for svc in self.services.values() if (proc := svc.managed_process()) is not None]
+        processes = []
+        for svc in list(self.services.values()):
+            with svc._spawn_lock:
+                proc = svc.managed_process()
+            if proc is not None:
+                processes.append(proc)
         errors = run_cleanup([lambda process=process: stop_owned_process(process) for process in processes])
         if errors:
             raise BaseExceptionGroup('Managed sidecar disposal failed', errors)
 
     def stop(self):
-        should_stop, monitor_thread = self._begin_stop()
+        should_stop, startup_thread, monitor_thread = self._begin_stop()
         if not should_stop:
             return
         logger.info("Stopping ProcessSupervisor and terminating managed sidecars...")
         errors: List[BaseException] = []
         try:
             errors = run_cleanup([
+                lambda: self._join_startup(startup_thread),
                 lambda: self._join_monitor(monitor_thread),
                 self._stop_services,
                 self.job.close,
@@ -10612,6 +10709,8 @@ def run_controller(args=None):
     server = ControllerHTTPServer((host, port), ControllerRequestHandler)
     with _controller_runtime(server):
         _initialize_controller(server, config, resolved_paths, goldendict, _wordfill, args)
+        if server.supervisor.enabled:
+            server.supervisor.start_background()
         startup_zid = generate_unique_zid()
         logger.info(f"Kardenwort Controller Daemon started on {host}:{server.server_port} (ZID: {startup_zid})")
         try:
@@ -10648,8 +10747,6 @@ def _initialize_controller(server, config, resolved_paths, goldendict, wordfill,
     server.arbiter.goldendict = goldendict
     enable_supervisor = not getattr(args, 'no_sidecars', False)
     server.supervisor = ProcessSupervisor(config, resolved_paths, enabled=enable_supervisor)
-    if enable_supervisor:
-        server.supervisor.start()
 
 
 def _controller_cleanup(server):

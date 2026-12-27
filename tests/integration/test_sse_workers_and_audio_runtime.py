@@ -10,6 +10,7 @@ from contextlib import contextmanager
 import configparser
 import errno
 import http.client
+from http.server import BaseHTTPRequestHandler
 import importlib.util
 import json
 import os
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any, Callable, Iterator
 import urllib.parse
 
@@ -26,13 +28,16 @@ import pytest
 
 from kardenwort_audio import AudioError
 import kardenwort_audio_runtime as audio_rt
+import kardenwort_controller as controller
 from kardenwort_controller import (
     ControllerRequestHandler,
     ProcessSupervisor,
     SessionArbiter,
+    SidecarService,
     WindowsJobObject,
     _controller_runtime,
 )
+from kardenwort_controller_lifetime import ControllerHTTPServer, stop_owned_process
 import kardenwort_desk as desk
 import kardenwort_events as events
 from kardenwort_events import EventDispatcher
@@ -757,3 +762,507 @@ def test_anki_tts_cli_hardening_redaction_deepcopy_validation_and_bounded_worker
         unblock.set()
 
     assert _wait_until(lambda: mod._GTTS_ACTIVE_WORKERS == 0 and live["current"] == 0, timeout=5.0)
+
+
+# =============================================================================
+# 4. Controller HTTP Readiness, Parallel Background Supervision & Loopback Bind
+# =============================================================================
+
+_DELAYED_SIDECAR_SCRIPT = """
+from http.server import BaseHTTPRequestHandler, HTTPServer
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+port = int(sys.argv[1])
+started_marker = Path(sys.argv[2])
+mode = sys.argv[3]
+arg = sys.argv[4]
+delay_s = float(sys.argv[5])
+started_at = time.monotonic()
+probed_marker = started_marker.with_suffix(".probed")
+
+
+def _is_ready() -> bool:
+    if (time.monotonic() - started_at) < delay_s:
+        return False
+    if mode == "file":
+        return Path(arg).exists()
+    if mode == "peers":
+        return len(list(started_marker.parent.glob("*.started"))) >= int(arg)
+    return False
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/health":
+            if not probed_marker.exists():
+                probed_marker.write_text("1", encoding="utf-8")
+            if _is_ready():
+                body = json.dumps({"status": "ok", "pid": os.getpid()}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+        self.send_response(503)
+        self.end_headers()
+
+    def log_message(self, *args):
+        pass
+
+
+class _NonReuseHTTPServer(HTTPServer):
+    allow_reuse_address = False
+
+
+server = _NonReuseHTTPServer(("127.0.0.1", port), _Handler)
+started_marker.write_text(str(os.getpid()), encoding="utf-8")
+try:
+    server.serve_forever(poll_interval=0.05)
+finally:
+    server.server_close()
+"""
+
+
+def _free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _get_json(
+    host: str,
+    port: int,
+    path: str,
+    *,
+    token: str = TOKEN,
+    timeout: float = 2.0,
+) -> tuple[int, dict[str, Any]]:
+    conn = http.client.HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("GET", path, headers={"X-API-Token": token})
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        return resp.status, json.loads(raw)
+    finally:
+        conn.close()
+
+
+def _write_controller_startup_config(root: Path) -> tuple[Path, configparser.ConfigParser, dict[str, Any]]:
+    results_dir = root / "results"
+    results_dir.mkdir(parents=True, exist_ok=True)
+    db_path = root / "controller.db"
+    config, paths, _, _ = desk.load_config(ROOT_DIR / "config.ini")
+    for key in config["environment"]:
+        if key in paths:
+            config.set("environment", key, str(paths[key]))
+    settings_ini = root / "provider-settings.ini"
+    secrets_ini = root / "provider-secrets.ini"
+    settings_ini.write_text("[Security]\nSecretsPath=provider-secrets.ini\n", encoding="utf-8")
+    secrets_ini.write_text("[DeepL]\nKey=fixture-only-key\n", encoding="utf-8")
+    config.set("environment", "deepl_settings_file", str(settings_ini))
+    ephemeral_spacy = _free_loopback_port()
+    ephemeral_trans = _free_loopback_port()
+    ephemeral_intelli = _free_loopback_port()
+    config.read_dict(
+        {
+            "settings": {"anki_mapping_file": str(paths["anki_mapping_file"])},
+            "storage": {"backend": "sqlite", "sqlite_db_path": str(db_path)},
+            "project_structure": {"generated_results_dir": str(results_dir)},
+            "services": {
+                "spacy_server_url": f"http://127.0.0.1:{ephemeral_spacy}",
+                "translation_server_url": f"http://127.0.0.1:{ephemeral_trans}",
+                "intellifiller_server_url": f"http://127.0.0.1:{ephemeral_intelli}",
+            },
+            "pipeline": {
+                "fast_connectivity_check_ips": "",
+                "progressive_text_translation": "false",
+            },
+            "server": {
+                "enabled": "true",
+                "host": "127.0.0.1",
+                "port": "0",
+                "controller_port": "0",
+                "api_key": TOKEN,
+                "update_delivery": "controller",
+            },
+            "wordfill": {"enabled": "false"},
+        }
+    )
+    cfg_path = root / "config.ini"
+    with cfg_path.open("w", encoding="utf-8") as stream:
+        config.write(stream)
+    isolated_paths = dict(paths)
+    isolated_paths.update(
+        base_dir=root,
+        results_dir=results_dir,
+        generated_results_dir=results_dir,
+        sqlite_db_path=db_path,
+        storage_backend="sqlite",
+    )
+    return cfg_path, config, isolated_paths
+
+
+def _make_delayed_sidecar(
+    root: Path,
+    name: str,
+    *,
+    mode: str,
+    arg: str,
+    delay_s: float = 0.0,
+) -> tuple[SidecarService, Path]:
+    script = root / f"{name}_sidecar.py"
+    script.write_text(_DELAYED_SIDECAR_SCRIPT, encoding="utf-8")
+    marker = root / f"{name}.started"
+    port = _free_loopback_port()
+    svc = SidecarService(
+        name=name,
+        port=port,
+        launch_cmd=[sys.executable, str(script), str(port), str(marker), mode, arg, str(delay_s)],
+        cwd=root,
+    )
+    return svc, marker
+
+
+def _cleanup_sidecar_processes(services: dict[str, SidecarService]) -> None:
+    for svc in services.values():
+        proc = svc.process
+        if proc is not None and proc.poll() is None:
+            stop_owned_process(proc)
+
+
+def test_controller_startup_serves_http_immediately_during_slow_sidecar_boot(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D1: run_controller serves /api/v1/health and /api/v1/config immediately while slow sidecar boots."""
+    case1 = tmp_path / "ready_then_healthy"
+    case1.mkdir()
+    cfg_path1, _, _ = _write_controller_startup_config(case1)
+    release_file1 = case1 / "release_sidecar"
+    slow_svc1, marker1 = _make_delayed_sidecar(
+        case1, "slow-spacy", mode="file", arg=str(release_file1), delay_s=0.0
+    )
+
+    case2 = tmp_path / "shutdown_during_boot"
+    case2.mkdir()
+    cfg_path2, _, _ = _write_controller_startup_config(case2)
+    never_file2 = case2 / "never_released"
+    slow_svc2, marker2 = _make_delayed_sidecar(
+        case2, "slow-cancel", mode="file", arg=str(never_file2), delay_s=0.0
+    )
+
+    state: dict[str, Any] = {
+        "services": {slow_svc1.name: slow_svc1},
+        "servers": [],
+        "supervisors": [],
+        "bound": threading.Event(),
+        "serving": threading.Event(),
+        "abort_serve": threading.Event(),
+    }
+
+    class _ObservedServer(ControllerHTTPServer):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            state["servers"].append(self)
+            state["bound"].set()
+
+        def serve_forever(self, *args: Any, **kwargs: Any) -> None:
+            if state["abort_serve"].is_set():
+                return
+            state["serving"].set()
+            return super().serve_forever(*args, **kwargs)
+
+    class _ObservedSupervisor(ProcessSupervisor):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.services = dict(state["services"])
+            state["supervisors"].append(self)
+
+    monkeypatch.setattr(controller, "ControllerHTTPServer", _ObservedServer)
+    monkeypatch.setattr(controller, "ProcessSupervisor", _ObservedSupervisor)
+
+    def _run_case(cfg_path: Path, errors: list[BaseException]) -> threading.Thread:
+        def _target() -> None:
+            try:
+                controller.run_controller(
+                    SimpleNamespace(config=cfg_path, host="127.0.0.1", port=0, no_sidecars=False)
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=_target, daemon=False)
+        thread.start()
+        return thread
+
+    # Part 1: HTTP /api/v1/health & /api/v1/config respond immediately before sidecar is healthy,
+    # then /api/v1/health transitions healthy: False -> True when sidecar becomes ready.
+    errors1: list[BaseException] = []
+    runner1 = _run_case(cfg_path1, errors1)
+    try:
+        assert state["bound"].wait(5.0), "Controller did not bind loopback port"
+        server1 = state["servers"][-1]
+        port1 = server1.server_port
+
+        h_status, h_body = _get_json("127.0.0.1", port1, "/api/v1/health", timeout=2.0)
+        assert h_status == 200
+        assert h_body["status"] == "success"
+        h_data = h_body["data"]
+        assert h_data["ok"] is True
+        assert h_data["services"]["slow-spacy"]["healthy"] is False
+
+        c_status, c_body = _get_json("127.0.0.1", port1, "/api/v1/config", timeout=2.0)
+        assert c_status == 200
+        assert c_body["status"] == "success"
+        c_data = c_body["data"]
+        assert c_data["ok"] is True
+        assert c_data["state_authority"] == "sqlite"
+        assert isinstance(c_data.get("default_language"), str) and bool(c_data["default_language"])
+
+        assert _wait_until(lambda: marker1.with_suffix(".probed").is_file(), timeout=5.0)
+        child_pid1 = int(marker1.read_text(encoding="utf-8").strip())
+        assert _pid_is_alive(child_pid1)
+
+        release_file1.write_text("ready", encoding="utf-8")
+        assert _wait_until(
+            lambda: _get_json("127.0.0.1", port1, "/api/v1/health", timeout=2.0)[1]["data"]["services"]["slow-spacy"][
+                "healthy"
+            ]
+            is True,
+            timeout=5.0,
+        )
+
+        server1.shutdown()
+        runner1.join(timeout=10.0)
+        assert not runner1.is_alive()
+        assert errors1 == []
+        assert _wait_until(lambda: not _pid_is_alive(child_pid1), timeout=3.0)
+    finally:
+        release_file1.write_text("cleanup", encoding="utf-8")
+        state["abort_serve"].set()
+        for sup in state["supervisors"]:
+            sup._monitor_stop.set()
+        if state["servers"] and state["serving"].is_set() and runner1.is_alive():
+            state["servers"][-1].shutdown()
+        runner1.join(timeout=10.0)
+        _cleanup_sidecar_processes({slow_svc1.name: slow_svc1})
+
+    # Part 2: Shutting down controller while background sidecar startup is still probing 503
+    # tears down HTTP and managed child process cleanly with zero orphans or watchdog.
+    state["services"] = {slow_svc2.name: slow_svc2}
+    state["bound"] = threading.Event()
+    state["serving"] = threading.Event()
+    state["abort_serve"] = threading.Event()
+
+    errors2: list[BaseException] = []
+    runner2 = _run_case(cfg_path2, errors2)
+    try:
+        assert state["bound"].wait(5.0), "Second controller did not bind loopback port"
+        server2 = state["servers"][-1]
+        port2 = server2.server_port
+
+        h2_status, h2_body = _get_json("127.0.0.1", port2, "/api/v1/health", timeout=2.0)
+        assert h2_status == 200
+        assert h2_body["data"]["services"]["slow-cancel"]["healthy"] is False
+        assert _wait_until(lambda: marker2.with_suffix(".probed").is_file(), timeout=5.0)
+        child_pid2 = int(marker2.read_text(encoding="utf-8").strip())
+        assert _pid_is_alive(child_pid2)
+
+        server2.shutdown()
+        runner2.join(timeout=8.0)
+        assert not runner2.is_alive()
+        assert errors2 == []
+        sup2 = state["supervisors"][-1]
+        assert sup2._monitor_thread is None
+        assert _wait_until(lambda: not _pid_is_alive(child_pid2), timeout=3.0)
+        if sys.platform == "win32":
+            assert sup2.job.job_handle is None
+    finally:
+        never_file2.write_text("cleanup", encoding="utf-8")
+        state["abort_serve"].set()
+        for sup in state["supervisors"]:
+            sup._monitor_stop.set()
+        if len(state["servers"]) >= 2 and state["serving"].is_set() and runner2.is_alive():
+            state["servers"][-1].shutdown()
+        runner2.join(timeout=10.0)
+        _cleanup_sidecar_processes({slow_svc2.name: slow_svc2})
+
+
+def test_supervisor_start_background_boots_delayed_sidecars_in_parallel(tmp_path: Path) -> None:
+    """D2: ProcessSupervisor.start_background returns immediately and boots 3 delayed sidecars concurrently."""
+    _, config, paths = _write_controller_startup_config(tmp_path)
+    peers_dir = tmp_path / "peers"
+    peers_dir.mkdir()
+    delay_s = 0.9
+    svcs_and_markers = [
+        _make_delayed_sidecar(peers_dir, f"peer-{idx}", mode="peers", arg="3", delay_s=delay_s)
+        for idx in (1, 2, 3)
+    ]
+    svcs = [svc for svc, _ in svcs_and_markers]
+    markers = [marker for _, marker in svcs_and_markers]
+    supervisor = ProcessSupervisor(config, paths, enabled=True)
+    supervisor.services = {svc.name: svc for svc in svcs}
+    try:
+        t0 = time.monotonic()
+        startup_thread = supervisor.start_background()
+        call_elapsed = time.monotonic() - t0
+        assert startup_thread is not None and isinstance(startup_thread, threading.Thread)
+        assert call_elapsed < 0.5, f"start_background() blocked for {call_elapsed:.2f}s"
+
+        assert _wait_until(
+            lambda: all(svc.is_healthy for svc in svcs)
+            and supervisor._monitor_thread is not None
+            and supervisor._monitor_thread.is_alive(),
+            timeout=10.0,
+        ), "Parallel delayed sidecars did not all become healthy with live watchdog"
+        total_elapsed = time.monotonic() - t0
+        assert _wait_until(lambda: not startup_thread.is_alive(), timeout=3.0)
+        assert total_elapsed < 8.0, f"Parallel boot unexpectedly took {total_elapsed:.2f}s"
+
+        spawn_times = [svc.spawn_time for svc in svcs]
+        assert all(st > 0 for st in spawn_times)
+        assert (max(spawn_times) - min(spawn_times)) < 2.0
+        assert all(svc.managed_by_supervisor and svc.is_healthy for svc in svcs)
+        pids = [int(m.read_text(encoding="utf-8").strip()) for m in markers]
+        assert all(_pid_is_alive(pid) for pid in pids)
+
+        supervisor.stop()
+        assert not supervisor._monitor_thread.is_alive()
+        assert all(svc.process is not None and svc.process.poll() is not None for svc in svcs)
+        assert all(_wait_until(lambda p=pid: not _pid_is_alive(p), timeout=3.0) for pid in pids)
+        if sys.platform == "win32":
+            assert supervisor.job.job_handle is None
+    finally:
+        supervisor.stop()
+        _cleanup_sidecar_processes(supervisor.services)
+
+
+def test_supervisor_stop_during_start_background_cancels_cleanly_with_zero_orphans(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """D2: stop() during active start_background cancels probes, joins workers, leaves 0 orphans & no watchdog."""
+    disabled_dir = tmp_path / "disabled"
+    disabled_dir.mkdir()
+    _, dis_cfg, dis_paths = _write_controller_startup_config(disabled_dir)
+    disabled_sup = ProcessSupervisor(dis_cfg, dis_paths, enabled=False)
+    try:
+        assert disabled_sup.start_background() is None
+    finally:
+        disabled_sup.stop()
+
+    cancel_dir = tmp_path / "cancel_active"
+    cancel_dir.mkdir()
+    _, config, paths = _write_controller_startup_config(cancel_dir)
+    never_file = cancel_dir / "never_released"
+    svcs_and_markers = [
+        _make_delayed_sidecar(cancel_dir, f"cancel-{idx}", mode="file", arg=str(never_file), delay_s=0.0)
+        for idx in (1, 2, 3)
+    ]
+    svcs = [svc for svc, _ in svcs_and_markers]
+    markers = [marker for _, marker in svcs_and_markers]
+    supervisor = ProcessSupervisor(config, paths, enabled=True)
+    supervisor.services = {svc.name: svc for svc in svcs}
+    try:
+        startup_thread = supervisor.start_background()
+        assert startup_thread is not None
+        assert startup_thread is supervisor._startup_thread
+        assert _wait_until(lambda: all(m.with_suffix(".probed").is_file() for m in markers), timeout=8.0)
+
+        pids = [int(m.read_text(encoding="utf-8").strip()) for m in markers]
+        assert all(_pid_is_alive(pid) for pid in pids)
+        assert all(svc.process is not None and svc.process.poll() is None for svc in svcs)
+
+        stop_errors: list[BaseException] = []
+
+        def _do_stop() -> None:
+            try:
+                supervisor.stop()
+            except BaseException as exc:
+                stop_errors.append(exc)
+
+        stopper = threading.Thread(target=_do_stop, daemon=False)
+        stopper.start()
+        stopper.join(timeout=5.0)
+        assert not stopper.is_alive(), "supervisor.stop() did not complete within 5s"
+        assert stop_errors == []
+
+        assert not startup_thread.is_alive()
+        lingering = [t.name for t in threading.enumerate() if t.name.startswith("SidecarSpawn-cancel-")]
+        assert lingering == []
+        assert supervisor._monitor_thread is None
+        assert supervisor._monitor_stop.is_set()
+        assert all(svc.process is not None and svc.process.poll() is not None for svc in svcs)
+        assert all(_wait_until(lambda p=pid: not _pid_is_alive(p), timeout=3.0) for pid in pids)
+        if sys.platform == "win32":
+            assert supervisor.job.job_handle is None
+
+        # Repeated stop remains safe and idempotent.
+        supervisor.stop()
+    finally:
+        supervisor.stop()
+        _cleanup_sidecar_processes(supervisor.services)
+
+    # Unexpected startup worker error surfaces cleanly via stop() and never wedges follow-up cleanup.
+    err_dir = tmp_path / "startup_error"
+    err_dir.mkdir()
+    _, err_cfg, err_paths = _write_controller_startup_config(err_dir)
+    err_sup = ProcessSupervisor(err_cfg, err_paths, enabled=True)
+    err_sup.services = {}
+
+    def _boom(_generation: int, _stop_event: threading.Event) -> None:
+        raise RuntimeError("synthetic background startup error")
+
+    monkeypatch.setattr(err_sup, "_spawn_services_parallel", _boom)
+    try:
+        err_thread = err_sup.start_background()
+        assert err_thread is not None
+        assert _wait_until(lambda: not err_thread.is_alive(), timeout=3.0)
+        with pytest.raises(BaseExceptionGroup, match="Supervisor disposal failed") as caught:
+            err_sup.stop()
+        assert any("synthetic background startup error" in str(exc) for exc in caught.value.exceptions)
+        err_sup.stop()
+    finally:
+        err_sup.stop()
+
+
+def test_controller_http_server_bind_bypasses_socket_getfqdn(monkeypatch: pytest.MonkeyPatch) -> None:
+    """D3: ControllerHTTPServer.server_bind sets server_name/server_port directly without socket.getfqdn."""
+    fqdn_calls: list[str] = []
+
+    def _forbid_getfqdn(name: str = "") -> str:
+        fqdn_calls.append(name)
+        raise AssertionError(f"ControllerHTTPServer.server_bind() must not call socket.getfqdn({name!r})")
+
+    monkeypatch.setattr(socket, "getfqdn", _forbid_getfqdn)
+
+    for host in ("127.0.0.1", "localhost"):
+        srv = ControllerHTTPServer((host, 0), BaseHTTPRequestHandler)
+        try:
+            assert fqdn_calls == []
+            assert srv.server_name == str(srv.server_address[0])
+            assert srv.server_port == srv.socket.getsockname()[1] > 0
+            assert srv.allow_reuse_address is False
+        finally:
+            srv.server_close()
+
+    if socket.has_ipv6:
+        ipv6_supported = False
+        try:
+            with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+                probe.bind(("::1", 0))
+                ipv6_supported = True
+        except OSError:
+            ipv6_supported = False
+        if ipv6_supported:
+            srv6 = ControllerHTTPServer(("::1", 0), BaseHTTPRequestHandler)
+            try:
+                assert fqdn_calls == []
+                assert srv6.server_name == "::1"
+                assert srv6.server_port == srv6.socket.getsockname()[1] > 0
+            finally:
+                srv6.server_close()

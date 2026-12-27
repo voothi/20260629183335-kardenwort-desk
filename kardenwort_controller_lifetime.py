@@ -4,6 +4,7 @@ from http.server import HTTPServer, ThreadingHTTPServer
 import ipaddress
 import queue
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -139,6 +140,12 @@ class ControllerHTTPServer(ThreadingHTTPServer):
         self.shutdown_error = None
         self._last_cache_prune = time.monotonic()
         super().__init__(*args, **kwargs)
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = str(host)
+        self.server_port = port
 
     def service_actions(self):
         EventDispatcher.get_instance().prune_polling_clients()
