@@ -26534,9 +26534,12 @@ def _plan_sqlite_save_delta(
             "kind": "delete",
             "delta": delta,
             "sentence_idx": sentence_idx,
+            "eff_sentence_idx": eff_s,
             "token_order": token_order,
+            "word_id": word_id,
             "target_lemma": target_lemma,
             "word_ids": [int(r["id"]) for r in del_records],
+            "pre_lemmas": {int(r["id"]): r.get("lemma") for r in del_records},
         }
 
     if is_selection:
@@ -26677,6 +26680,97 @@ def _validate_sqlite_planned_batch_conflicts(
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
 
+def _resolve_sqlite_deleted_target_lemma(
+    op: Dict[str, Any],
+    live_records: Sequence[Dict[str, Any]],
+) -> Optional[str]:
+    """Derive the deletion-time target_lemma for a qualified single-row Delete."""
+    req_target = op.get("target_lemma")
+    if req_target is None or len(live_records) != 1:
+        return req_target
+    rec = live_records[0]
+    actual_lemma = rec.get("lemma")
+    if actual_lemma == op.get("pre_lemmas", {}).get(int(rec["id"])):
+        return req_target
+    if SqliteStorageAdapter._parse_opt_target_lemma(actual_lemma) is None:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            "Qualified deletion target lemma cannot be blank after rename",
+        )
+    return actual_lemma
+
+
+def _build_sqlite_deleted_row_item(
+    op: Dict[str, Any],
+    live_records: List[Dict[str, Any]],
+    *,
+    receipt: Any,
+) -> Dict[str, Any]:
+    """Build the returned deleted_rows entry without mutating the submitted delta."""
+    effective_target = _resolve_sqlite_deleted_target_lemma(op, live_records)
+    delta = op["delta"]
+    if receipt is None:
+        item = dict(delta, restore=live_records)
+        if effective_target is not None:
+            item["target_lemma"] = effective_target
+        return item
+    item = {
+        "column": delta["column"],
+        "sentence_idx": op["sentence_idx"],
+        "token_order": op["token_order"],
+        "value": delta["value"],
+        "restore": live_records,
+    }
+    if effective_target is not None:
+        item["target_lemma"] = effective_target
+    return item
+
+
+def _verify_single_sqlite_deletion_inverse(
+    conn,
+    session_zid: str,
+    op: Dict[str, Any],
+    del_item: Dict[str, Any],
+) -> None:
+    """Verify one produced deletion item passes strict restore validation against post-batch state."""
+    try:
+        SqliteStorageAdapter._validate_restore_records(
+            conn,
+            session_zid,
+            op["token_order"],
+            del_item["restore"],
+            sentence_idx=op["eff_sentence_idx"],
+            word_id=op["word_id"],
+            target_lemma=del_item.get("target_lemma"),
+        )
+    except StructuredError as exc:
+        raise StructuredError(
+            ErrorCode.INVALID_PAYLOAD,
+            f"Deletion result cannot be safely reversed: {exc.message}",
+        ) from exc
+
+
+def _verify_sqlite_produced_deletions(
+    conn,
+    session_zid: str,
+    produced_deletions: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+) -> None:
+    """Verify every produced deletion inverse is individually and jointly non-colliding before commit."""
+    if not produced_deletions:
+        return
+    deleted_entries: List[Tuple[int, int, Any, Any]] = []
+    for op, del_item in produced_deletions:
+        _verify_single_sqlite_deletion_inverse(conn, session_zid, op, del_item)
+        for rec in del_item["restore"]:
+            deleted_entries.append(
+                (int(rec["sentence_index"]), int(rec["token_order"]), rec.get("lemma"), rec.get("quotation"))
+            )
+    try:
+        bundle_contracts.validate_unique_occurrence_coords(deleted_entries, session_zid)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+
 def _apply_planned_sqlite_save_op(
     conn,
     storage_adapter,
@@ -26689,6 +26783,7 @@ def _apply_planned_sqlite_save_op(
     zid: str,
     receipt: Any,
     deleted_rows: List[Dict[str, Any]],
+    produced_deletions: Optional[List[Tuple[Dict[str, Any], Dict[str, Any]]]] = None,
 ) -> None:
     """Apply one pre-resolved Save delta inside the active SQLite write transaction."""
     kind = op["kind"]
@@ -26754,14 +26849,10 @@ def _apply_planned_sqlite_save_op(
             )
             if key in selected_deleted:
                 rec["_overview_selected"] = True
-        if receipt is None:
-            deleted_rows.append(dict(delta, restore=live_records))
-        else:
-            del_item = dict(column=col_name, sentence_idx=op["sentence_idx"],
-                            token_order=op["token_order"], value=val, restore=live_records)
-            if op["target_lemma"]:
-                del_item["target_lemma"] = op["target_lemma"]
-            deleted_rows.append(del_item)
+        del_item = _build_sqlite_deleted_row_item(op, live_records, receipt=receipt)
+        deleted_rows.append(del_item)
+        if produced_deletions is not None:
+            produced_deletions.append((op, del_item))
         return
     if kind == "select_overview":
         cur_row = conn.execute(
@@ -26885,6 +26976,7 @@ def core_edit_save(
 
             _validate_sqlite_planned_batch_conflicts(conn, session_zid, planned_ops, mapping)
 
+            produced_deletions: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
             for op in planned_ops:
                 _apply_planned_sqlite_save_op(
                     conn,
@@ -26897,7 +26989,10 @@ def core_edit_save(
                     zid=zid,
                     receipt=receipt,
                     deleted_rows=deleted_rows,
+                    produced_deletions=produced_deletions,
                 )
+
+            _verify_sqlite_produced_deletions(conn, session_zid, produced_deletions)
 
             updated_restored = storage_adapter.restore_session(session_zid, connection=conn)
             new_fingerprint = canonical_sqlite_fingerprint(updated_restored)

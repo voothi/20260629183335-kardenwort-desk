@@ -6783,6 +6783,458 @@ def test_step723_phase2_a2_sqlite_save_direct_adapter_and_undo_invariants(tmp_pa
     assert (1, 1) in adapter.get_overview_selection_coords(shared_zid)
 
 
+def _step724_cold_full_words(db_path: Path, session_zid: str) -> list[dict[str, Any]]:
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute(
+            "SELECT id, session_zid, sentence_index, token_order, quotation, lemma, "
+            "word_destination, selected FROM words WHERE session_zid = ? ORDER BY id ASC",
+            (session_zid,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def _step724_cold_overview_entries(db_path: Path, session_zid: str) -> list[Any]:
+    import kardenwort_overview_membership as overview_membership
+
+    with sqlite3.connect(str(db_path)) as conn:
+        return overview_membership.read_session_overview_entries(conn, session_zid)
+
+
+def test_step724_phase2_r2_sqlite_renamed_deletion_inverse_and_controls(tmp_path: Path) -> None:
+    """Step 7.24 Phase 2 (R2a, R2e-R2g): Reversible qualified SQLite deletion across rename & controls."""
+    import copy
+
+    cfg, paths, adapter, db_path = _step722_make_sqlite_env(tmp_path)
+    ord_zid = "20261227111535"
+    suf_zid = "20261227111535-1"
+    beim_zid = "20261227111536"
+    multi_zid = "20261227111537"
+    grp_zid = "20261227111538"
+    dup_haus_zid = "20261227111539"
+    now_ts = int(time.time())
+
+    # 1. R2a Core Direct SQLite (no receipt) + Identified SQLite (SaveReceipt):
+    #    single Save renames Haus -> Heim, edits translation, and deletes Haus (qualified).
+    for owner_idx, owner in enumerate((ord_zid, suf_zid)):
+        _step722_seed_owner(
+            adapter,
+            owner,
+            [(1, 0, "Haus", "dom", 1), (2, 0, "Baum", "derevo", 0)],
+        )
+        assert adapter.update_word_selection(owner, 0, 0, True, target_sentence_idx=1, overview=True) is True
+        words_before = _step724_cold_full_words(db_path, owner)
+        ov_before = _step724_cold_overview_entries(db_path, owner)
+        assert ov_before == [(1, 0)]
+        haus_row = [w for w in words_before if w["lemma"] == "Haus"][0]
+        baum_row = [w for w in words_before if w["lemma"] == "Baum"][0]
+        haus_id = int(haus_row["id"])
+
+        batch = [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": "Heim",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordDestination", "value": "zhilishche",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "_delete", "value": True,
+            },
+        ]
+        batch_frozen = copy.deepcopy(batch)
+
+        if owner_idx == 0:
+            # Direct SQLite (no receipt)
+            del_res = desk.core_edit_save(owner, batch, cfg, paths, language="de")
+            assert batch == batch_frozen
+            assert len(del_res["deleted_rows"]) == 1
+            del_item = del_res["deleted_rows"][0]
+            assert del_item["row_id"] == 0
+            assert del_item["target_lemma"] == "Heim"
+            assert len(del_item["restore"]) == 1
+            rec = del_item["restore"][0]
+            assert rec["id"] == haus_id
+            assert rec["session_zid"] == owner
+            assert rec["sentence_index"] == 1 and rec["token_order"] == 0
+            assert rec["lemma"] == "Heim" and rec["quotation"] == "Haus"
+            assert rec["word_destination"] == "zhilishche" and rec["selected"] == 1
+            assert rec.get("_overview_selected") is True
+            assert _step724_cold_full_words(db_path, owner) == [baum_row]
+            assert _step724_cold_overview_entries(db_path, owner) == []
+
+            # Adverse R2g while deleted: substituting old lemma/wrong id/sentence/token/owner fails atomically
+            valid_edit_baum = {
+                "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                "column": "WordDestination", "value": "should-rollback",
+            }
+            for bad_undo in (
+                dict(del_item, value=False, target_lemma="Haus"),
+                dict(del_item, value=False, word_id=int(baum_row["id"])),
+                dict(del_item, value=False, sentence_idx=2),
+                dict(del_item, value=False, token_order=5),
+                dict(del_item, value=False, restore=[dict(rec, session_zid=suf_zid)]),
+                dict(del_item, value=False, restore=[dict(rec, id=int(baum_row["id"]))]),
+            ):
+                with pytest.raises(StructuredError) as bad_exc:
+                    desk.core_edit_save(
+                        owner, [valid_edit_baum, bad_undo], cfg, paths, language="de",
+                        fingerprint=del_res["fingerprint"],
+                    )
+                assert bad_exc.value.error_code in (ErrorCode.INVALID_PAYLOAD, ErrorCode.ROW_STALE), bad_undo
+                assert _step724_cold_full_words(db_path, owner) == [baum_row]
+                assert _step724_cold_overview_entries(db_path, owner) == []
+
+            # Direct Undo reversing ONLY the deletion flag
+            undo_item = dict(del_item, value=False)
+            undo_res = desk.core_edit_save(
+                owner, [undo_item], cfg, paths, language="de", fingerprint=del_res["fingerprint"]
+            )
+            assert undo_res["status"] == "success"
+        else:
+            # Receipt-backed direct SQLite (SaveReceipt)
+            req_id = f"{now_ts:010d}-{'1' * 32}"
+            rcpt = SaveReceipt.from_snapshot(req_id, owner, batch, None, "de")
+            del_res = desk.core_edit_save(owner, batch, cfg, paths, language="de", receipt=rcpt)
+            assert batch == batch_frozen
+            assert len(del_res["deleted_rows"]) == 1
+            del_item = del_res["deleted_rows"][0]
+            assert "row_id" not in del_item
+            assert del_item["target_lemma"] == "Heim"
+            assert del_item["restore"][0]["id"] == haus_id
+            assert del_item["restore"][0]["lemma"] == "Heim"
+            assert del_item["restore"][0].get("_overview_selected") is True
+
+            # Duplicate receipt submission returns identical outcome idempotently
+            dup_res = desk.core_edit_save(owner, batch, cfg, paths, language="de", receipt=rcpt)
+            assert dup_res.get("_receipt_duplicate") is True
+            assert dup_res["deleted_rows"] == del_res["deleted_rows"]
+
+            # Receipt Undo with old lemma "Haus" fails closed
+            bad_rcpt_undo = [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "_delete", "value": False, "restore_receipt": req_id,
+            }]
+            with pytest.raises(SaveReceiptError):
+                desk.core_edit_save(
+                    owner, bad_rcpt_undo, cfg, paths, language="de",
+                    receipt=SaveReceipt.from_snapshot(f"{now_ts:010d}-{'2' * 32}", owner, bad_rcpt_undo, None, "de"),
+                )
+            assert _step724_cold_full_words(db_path, owner) == [baum_row]
+
+            # Valid receipt Undo using deletion-time target_lemma and restore_receipt only
+            undo_by_rcpt = [{
+                "row_id": 0, "sentence_idx": del_item["sentence_idx"], "token_order": del_item["token_order"],
+                "target_lemma": del_item["target_lemma"], "column": "_delete", "value": False,
+                "restore_receipt": req_id,
+            }]
+            undo_rcpt = SaveReceipt.from_snapshot(
+                f"{now_ts:010d}-{'3' * 32}", owner, undo_by_rcpt, del_res["fingerprint"], "de"
+            )
+            undo_res = desk.core_edit_save(
+                owner, undo_by_rcpt, cfg, paths, language="de",
+                fingerprint=del_res["fingerprint"], receipt=undo_rcpt,
+            )
+            assert undo_res["status"] == "success"
+
+        words_after = _step724_cold_full_words(db_path, owner)
+        assert words_after == [
+            dict(haus_row, lemma="Heim", word_destination="zhilishche"),
+            baum_row,
+        ]
+        assert _step724_cold_overview_entries(db_path, owner) == [(1, 0)]
+
+    # 2. Chained rename (last edit wins) + NFD/Unicode display preservation + custom mapped lemma column
+    chain_batch = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "WordSource", "value": "Huette"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "WordSource", "value": "U\u0308ber"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "_delete", "value": True},
+    ]
+    chain_res = desk.core_edit_save(ord_zid, chain_batch, cfg, paths, language="de")
+    chain_del = chain_res["deleted_rows"][0]
+    assert chain_del["target_lemma"] == "U\u0308ber"
+    assert chain_del["restore"][0]["lemma"] == "U\u0308ber"
+    chain_undo = desk.core_edit_save(
+        ord_zid, [dict(chain_del, value=False)], cfg, paths, language="de", fingerprint=chain_res["fingerprint"]
+    )
+    assert chain_undo["status"] == "success"
+    assert _step724_cold_full_words(db_path, ord_zid)[0]["lemma"] == "U\u0308ber"
+
+    custom_map = tmp_path / "custom-lemma-mapping.ini"
+    custom_map.write_text(
+        "[fields]\nTokenOrder\nQuotation\nCustomLemma\nWordDestination\n"
+        "SentenceSourceIndex\nSentenceSource\nSentenceDestination\nDeskSelected\n\n"
+        "[desk_columns]\nQuotation=quotation\nCustomLemma=lemma\nWordDestination=word_translation\n"
+        "SentenceSourceIndex=sentence_index\nSentenceSource=sentence_source\n"
+        "SentenceDestination=sentence_destination\nDeskSelected=selected\n\n"
+        "[desk_editable]\neditable_columns=CustomLemma,WordDestination,DeskSelected\n",
+        encoding="utf-8",
+    )
+    custom_paths = dict(paths, anki_mapping_file=custom_map)
+    custom_cfg = configparser.ConfigParser(interpolation=None)
+    custom_cfg.read_dict({s: dict(cfg.items(s)) for s in cfg.sections()})
+    custom_cfg.set("settings", "anki_mapping_file", str(custom_map))
+    custom_del_res = desk.core_edit_save(
+        ord_zid,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "U\u0308ber",
+             "column": "CustomLemma", "value": "Anwesen"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "U\u0308ber",
+             "column": "_delete", "value": True},
+        ],
+        custom_cfg,
+        custom_paths,
+        language="de",
+    )
+    assert custom_del_res["deleted_rows"][0]["target_lemma"] == "Anwesen"
+    desk.core_edit_save(
+        ord_zid,
+        [dict(custom_del_res["deleted_rows"][0], value=False)],
+        custom_cfg,
+        custom_paths,
+        language="de",
+        fingerprint=custom_del_res["fingerprint"],
+    )
+    assert _step724_cold_full_words(db_path, ord_zid)[0]["lemma"] == "Anwesen"
+
+    # 3. R2e Shared-token Beim (bei + der) with partial Overview membership (selected & unselected sibling)
+    adapter.save_session(
+        session_zid=beim_zid,
+        slug="beim-r2e",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim.\nBaum.",
+        sentences=[
+            {"session_zid": beim_zid, "sentence_index": 1, "sentence_source": "Beim."},
+            {"session_zid": beim_zid, "sentence_index": 2, "sentence_source": "Baum."},
+        ],
+        words=[
+            {
+                "session_zid": beim_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "bei", "word_destination": "pri", "selected": 1,
+            },
+            {
+                "session_zid": beim_zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "lemma": "der", "word_destination": "art", "selected": 0,
+            },
+            {
+                "session_zid": beim_zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "lemma": "Baum", "word_destination": "derevo", "selected": 0,
+            },
+        ],
+    )
+    assert adapter.update_word_selection(
+        beim_zid, 0, 0, True, target_sentence_idx=1, target_lemma="bei", overview=True
+    ) is True
+    beim_init = _step724_cold_full_words(db_path, beim_zid)
+    bei_row = [w for w in beim_init if w["lemma"] == "bei"][0]
+    der_row = [w for w in beim_init if w["lemma"] == "der"][0]
+    baum_beim = [w for w in beim_init if w["lemma"] == "Baum"][0]
+    assert _step724_cold_overview_entries(db_path, beim_zid) == [(1, 0, "bei")]
+
+    # 3a. Selected constituent (bei -> an + Delete)
+    bei_del_res = desk.core_edit_save(
+        beim_zid,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "WordSource", "value": "an"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+             "column": "_delete", "value": True},
+        ],
+        cfg, paths, language="de",
+    )
+    bei_item = bei_del_res["deleted_rows"][0]
+    assert bei_item["target_lemma"] == "an"
+    assert bei_item["restore"][0]["id"] == bei_row["id"]
+    assert bei_item["restore"][0].get("_overview_selected") is True
+    assert _step724_cold_full_words(db_path, beim_zid) == [der_row, baum_beim]
+    assert _step724_cold_overview_entries(db_path, beim_zid) == []
+
+    desk.core_edit_save(
+        beim_zid, [dict(bei_item, value=False)], cfg, paths, language="de",
+        fingerprint=bei_del_res["fingerprint"],
+    )
+    an_row = dict(bei_row, lemma="an")
+    assert _step724_cold_full_words(db_path, beim_zid) == [an_row, der_row, baum_beim]
+    assert _step724_cold_overview_entries(db_path, beim_zid) == [(1, 0, "an")]
+
+    # 3b. Unselected sibling (der -> dem + Delete) while an remains selected
+    der_del_res = desk.core_edit_save(
+        beim_zid,
+        [
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der",
+             "column": "WordSource", "value": "dem"},
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "der",
+             "column": "_delete", "value": True},
+        ],
+        cfg, paths, language="de",
+    )
+    der_item = der_del_res["deleted_rows"][0]
+    assert der_item["target_lemma"] == "dem"
+    assert der_item["restore"][0]["id"] == der_row["id"]
+    assert der_item["restore"][0].get("_overview_selected") is not True
+    assert _step724_cold_full_words(db_path, beim_zid) == [an_row, baum_beim]
+    assert _step724_cold_overview_entries(db_path, beim_zid) == [(1, 0)]
+
+    desk.core_edit_save(
+        beim_zid, [dict(der_item, value=False)], cfg, paths, language="de",
+        fingerprint=der_del_res["fingerprint"],
+    )
+    dem_row = dict(der_row, lemma="dem")
+    assert _step724_cold_full_words(db_path, beim_zid) == [an_row, dem_row, baum_beim]
+    assert _step724_cold_overview_entries(db_path, beim_zid) == [(1, 0, "an")]
+
+    # 4. R2f Multiple independent deletions + ordinary Delete + unqualified group Delete
+    _step722_seed_owner(
+        adapter,
+        multi_zid,
+        [(1, 0, "Haus", "dom", 1), (2, 0, "Baum", "derevo", 0), (3, 0, "Wald", "les0", 0)],
+    )
+    multi_before = _step724_cold_full_words(db_path, multi_zid)
+    m_res = desk.core_edit_save(
+        multi_zid,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "WordSource", "value": "Heim"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "_delete", "value": True},
+            {"row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+             "column": "WordSource", "value": "Buche"},
+            {"row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+             "column": "_delete", "value": True},
+            {"row_id": 2, "sentence_idx": 3, "token_order": 0, "target_lemma": "Wald",
+             "column": "WordDestination", "value": "les1"},
+        ],
+        cfg, paths, language="de",
+    )
+    assert [d["target_lemma"] for d in m_res["deleted_rows"]] == ["Heim", "Buche"]
+    assert [d["restore"][0]["id"] for d in m_res["deleted_rows"]] == [
+        multi_before[0]["id"], multi_before[1]["id"]
+    ]
+    desk.core_edit_save(
+        multi_zid,
+        [dict(d, value=False) for d in m_res["deleted_rows"]],
+        cfg, paths, language="de", fingerprint=m_res["fingerprint"],
+    )
+    assert _step724_cold_full_words(db_path, multi_zid) == [
+        dict(multi_before[0], lemma="Heim"),
+        dict(multi_before[1], lemma="Buche"),
+        dict(multi_before[2], word_destination="les1"),
+    ]
+
+    # Ordinary qualified delete without rename preserves caller target_lemma casing ("heim")
+    ord_del = desk.core_edit_save(
+        multi_zid,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "heim",
+          "column": "_delete", "value": True}],
+        cfg, paths, language="de",
+    )
+    assert ord_del["deleted_rows"][0]["target_lemma"] == "heim"
+    desk.core_edit_save(
+        multi_zid, [dict(ord_del["deleted_rows"][0], value=False)], cfg, paths, language="de",
+        fingerprint=ord_del["fingerprint"],
+    )
+
+    # Unqualified multi-sentence group delete NEVER gains first member's lemma
+    _step722_seed_owner(
+        adapter, grp_zid, [(1, 0, "Haus", "dom", 0), (2, 0, "Baum", "derevo", 0)]
+    )
+    grp_before = _step724_cold_full_words(db_path, grp_zid)
+    grp_res = desk.core_edit_save(
+        grp_zid,
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+             "column": "WordSource", "value": "Heim"},
+            {"row_id": 0, "token_order": 0, "column": "_delete", "value": True},
+        ],
+        cfg, paths, language="de",
+    )
+    grp_item = grp_res["deleted_rows"][0]
+    assert "target_lemma" not in grp_item
+    assert [r["lemma"] for r in grp_item["restore"]] == ["Heim", "Baum"]
+    desk.core_edit_save(
+        grp_zid, [dict(grp_item, value=False)], cfg, paths, language="de",
+        fingerprint=grp_res["fingerprint"],
+    )
+    assert _step724_cold_full_words(db_path, grp_zid) == [
+        dict(grp_before[0], lemma="Heim"),
+        grp_before[1],
+    ]
+
+    # 5. R2g Pre-commit rejection of unrepresentable, blank, ambiguous, or colliding qualified inverses
+    # 5a. Blank post-rename qualified delete fails before commit
+    for blank_val in ("", "   "):
+        grp_snap = _step724_cold_full_words(db_path, grp_zid)
+        with pytest.raises(StructuredError) as blank_exc:
+            desk.core_edit_save(
+                grp_zid,
+                [
+                    {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                     "column": "WordSource", "value": blank_val},
+                    {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                     "column": "_delete", "value": True},
+                ],
+                cfg, paths, language="de",
+            )
+        assert blank_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert _step724_cold_full_words(db_path, grp_zid) == grp_snap
+
+    # 5b. Qualified multi-sentence group delete with one renamed member is unrepresentable -> reject
+    _step722_seed_owner(
+        adapter, dup_haus_zid, [(1, 0, "Haus", "dom1", 0), (2, 0, "Haus", "dom2", 0)]
+    )
+    dup_snap = _step724_cold_full_words(db_path, dup_haus_zid)
+    with pytest.raises(StructuredError) as mgrp_exc:
+        desk.core_edit_save(
+            dup_haus_zid,
+            [
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordSource", "value": "Heim"},
+                {"row_id": 0, "token_order": 0, "target_lemma": "Haus",
+                 "column": "_delete", "value": True},
+            ],
+            cfg, paths, language="de",
+        )
+    assert mgrp_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert _step724_cold_full_words(db_path, dup_haus_zid) == dup_snap
+
+    # 5c. Intra-batch colliding inverses on shared Beim slot (delete + sibling renamed to deleted lemma,
+    #     and two renamed deletions producing identical (s, t, norm_lemma)) -> reject before commit
+    beim_snap = _step724_cold_full_words(db_path, beim_zid)
+    beim_ov_snap = _step724_cold_overview_entries(db_path, beim_zid)
+    for colliding_batch in (
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "an",
+             "column": "WordSource", "value": "zu"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "an",
+             "column": "_delete", "value": True},
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "dem",
+             "column": "WordSource", "value": "zu"},
+        ],
+        [
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "an",
+             "column": "WordSource", "value": "zu"},
+            {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "an",
+             "column": "_delete", "value": True},
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "dem",
+             "column": "WordSource", "value": "zu"},
+            {"row_id": 1, "sentence_idx": 1, "token_order": 0, "target_lemma": "dem",
+             "column": "_delete", "value": True},
+        ],
+    ):
+        with pytest.raises(StructuredError) as col_exc:
+            desk.core_edit_save(beim_zid, colliding_batch, cfg, paths, language="de")
+        assert col_exc.value.error_code == ErrorCode.INVALID_PAYLOAD, colliding_batch
+        assert _step724_cold_full_words(db_path, beim_zid) == beim_snap
+        assert _step724_cold_overview_entries(db_path, beim_zid) == beim_ov_snap
+
+
 def _step723_p5_read_tsv_lemmas(tsv_path: Path) -> list[str]:
     import csv
 

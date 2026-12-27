@@ -4001,3 +4001,574 @@ def test_step723_phase2_a2_http_conflicting_sentences_receipts_events_and_export
         finally:
             events.EventDispatcher.get_instance().unregister(ord_zid, ch_ord)
             events.EventDispatcher.get_instance().unregister(suf_zid, ch_suf)
+
+
+def _step724_http_seed_session(env: Any, owner: str, rows: list[list[str]], *, language: str = "de") -> None:
+    tsv = "\n".join(["\t".join(HEADERS), *("\t".join(r) for r in rows)]) + "\n"
+    st, pay = _post_json(
+        env.port,
+        "/api/v1/sessions/import-tsv",
+        {"tsv_content": tsv, "zid": owner, "slug": f"s-{owner}", "source_language": language},
+    )
+    assert st == 200, (owner, st, pay)
+
+
+def _step724_http_cold_state(
+    db_path: Path, owner: str
+) -> tuple[list[dict[str, Any]], list[Any], list[dict[str, Any]]]:
+    import sqlite3
+    import kardenwort_overview_membership as overview_membership
+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        words = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT id, session_zid, sentence_index, token_order, quotation, lemma, "
+                "word_destination, selected FROM words WHERE session_zid = ? ORDER BY id ASC",
+                (owner,),
+            ).fetchall()
+        ]
+        ov = overview_membership.read_session_overview_entries(conn, owner)
+        rcpts = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT request_id, session_zid, digest, expires_at, outcome "
+                "FROM save_receipts WHERE session_zid = ? ORDER BY request_id ASC",
+                (owner,),
+            ).fetchall()
+        ]
+        return words, ov, rcpts
+
+
+def test_step724_phase2_r2_http_receipt_positive_control_and_legacy_echo(tmp_path: Path) -> None:
+    """Step 7.24 Phase 2 (R2b/R2c positive control): Ordinary receipt recovery, fence, & legacy-echo compatibility."""
+    import sqlite3
+
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        ord_zid = "20261227112001"
+        legacy_zid = "20261227112002"
+        other_zid = "20261227112003"
+        now_ts = int(time.time())
+
+        haus_baum_rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "1"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, ord_zid, haus_baum_rows)
+        _step724_http_seed_session(env, legacy_zid, haus_baum_rows)
+        _step724_http_seed_session(env, other_zid, haus_baum_rows)
+
+        assert env.adapter.update_word_selection(
+            ord_zid, 0, 0, True, target_sentence_idx=1, overview=True
+        ) is True
+        assert env.adapter.update_word_selection(
+            legacy_zid, 0, 0, True, target_sentence_idx=1, overview=True
+        ) is True
+
+        ch_ord = events.EventDispatcher.get_instance().register(ord_zid)
+        ch_leg = events.EventDispatcher.get_instance().register(legacy_zid)
+        try:
+            # 1. Ordinary identified Delete (no rename) -> receipt lookup, duplicate, Undo by receipt
+            words_before, ov_before, _ = _step724_http_cold_state(db_path, ord_zid)
+            assert ov_before == [(1, 0)]
+            haus_row = [w for w in words_before if w["lemma"] == "Haus"][0]
+            baum_row = [w for w in words_before if w["lemma"] == "Baum"][0]
+
+            req_del = f"{now_ts:010d}-{'a' * 32}"
+            del_body = {
+                "session_zid": ord_zid, "language": "de", "save_request_id": req_del,
+                "deltas": [{
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                    "column": "_delete", "value": True,
+                }],
+            }
+            st_d1, pay_d1 = _post_json(env.port, "/session/save", del_body)
+            assert st_d1 == 200, (st_d1, pay_d1)
+            res_d1 = pay_d1.get("data", pay_d1)
+            evs_d1 = _drain(ch_ord)
+            assert len(evs_d1) == 1
+            assert evs_d1[0]["deltas"][0]["target_lemma"] == "Haus"
+            assert res_d1["deleted_rows"][0]["target_lemma"] == "Haus"
+            assert "row_id" not in res_d1["deleted_rows"][0]
+
+            # Committed lookup & duplicate yield identical outcome with zero extra SSE events
+            st_lk, pay_lk = _post_json(env.port, "/session/save-receipt", del_body)
+            assert st_lk == 200 and pay_lk.get("data", pay_lk) == {"status": "committed", "result": res_d1}
+            assert _drain(ch_ord) == []
+            st_dup, pay_dup = _post_json(env.port, "/session/save", del_body)
+            assert st_dup == 200 and pay_dup.get("data", pay_dup) == res_d1
+            assert _drain(ch_ord) == []
+
+            # Reused request_id with altered payload or foreign session fails with 409 ROW_STALE
+            st_bad_dig, pay_bad_dig = _post_json(
+                env.port, "/session/save",
+                dict(del_body, deltas=[{
+                    "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                    "column": "_delete", "value": True,
+                }]),
+            )
+            assert st_bad_dig == 409 and pay_bad_dig.get("error_code") == "ROW_STALE"
+            st_bad_own, pay_bad_own = _post_json(
+                env.port, "/session/save", dict(del_body, session_zid=other_zid)
+            )
+            assert st_bad_own == 409 and pay_bad_own.get("error_code") == "ROW_STALE"
+            assert _drain(ch_ord) == []
+
+            # Undo via restore_receipt restores exact row, ID, and Overview membership
+            req_undo = f"{now_ts:010d}-{'b' * 32}"
+            undo_body = {
+                "session_zid": ord_zid, "language": "de", "save_request_id": req_undo,
+                "fingerprint": res_d1["fingerprint"],
+                "deltas": [{
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                    "column": "_delete", "value": False, "restore_receipt": req_del,
+                }],
+            }
+            st_u, pay_u = _post_json(env.port, "/session/save", undo_body)
+            assert st_u == 200, (st_u, pay_u)
+            assert len(_drain(ch_ord)) == 1
+            words_after, ov_after, _ = _step724_http_cold_state(db_path, ord_zid)
+            assert words_after == [haus_row, baum_row]
+            assert ov_after == [(1, 0)]
+
+            # 2. Fenced uncommitted receipt cannot authorize restore_receipt
+            req_fence = f"{now_ts:010d}-{'c' * 32}"
+            fence_body = {
+                "session_zid": other_zid, "language": "de", "save_request_id": req_fence,
+                "deltas": [{
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                    "column": "_delete", "value": True,
+                }],
+            }
+            st_f, pay_f = _post_json(env.port, "/session/save-receipt", fence_body)
+            assert st_f == 200 and pay_f.get("data", pay_f) == {"status": "uncommitted"}
+            st_fu, pay_fu = _post_json(
+                env.port, "/session/save",
+                {
+                    "session_zid": other_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'d' * 32}",
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "_delete", "value": False, "restore_receipt": req_fence,
+                    }],
+                },
+            )
+            assert st_fu == 409 and pay_fu.get("error_code") == "ROW_STALE"
+
+            # 3. Legacy-echo committed receipt (echoes target_lemma='Haus', record has lemma='Heim'):
+            #    stored outcome stays immutable; restore with 'Haus' fails, restore with 'Heim' succeeds.
+            leg_words_0, _, _ = _step724_http_cold_state(db_path, legacy_zid)
+            leg_haus = [w for w in leg_words_0 if w["lemma"] == "Haus"][0]
+            leg_baum = [w for w in leg_words_0 if w["lemma"] == "Baum"][0]
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.row_factory = sqlite3.Row
+                full_rec = dict(
+                    conn.execute("SELECT * FROM words WHERE id = ?", (leg_haus["id"],)).fetchone()
+                )
+            full_rec["lemma"] = "Heim"
+            full_rec["_overview_selected"] = True
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute("DELETE FROM words WHERE id = ?", (leg_haus["id"],))
+                conn.execute("DELETE FROM overview_selections WHERE session_zid = ?", (legacy_zid,))
+                conn.commit()
+
+            leg_req_id = f"{now_ts:010d}-{'e' * 32}"
+            leg_orig_deltas = [
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordSource", "value": "Heim"},
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "_delete", "value": True},
+            ]
+            leg_rcpt = SaveReceipt.from_snapshot(leg_req_id, legacy_zid, leg_orig_deltas, None, "de")
+            leg_outcome = {
+                "status": "success",
+                "deleted_rows": [{
+                    "column": "_delete", "sentence_idx": 1, "token_order": 0, "value": True,
+                    "target_lemma": "Haus", "restore": [full_rec],
+                }],
+                "fingerprint": "legacy-fp",
+                "session_zid": legacy_zid,
+                "zid": "20261227112009",
+            }
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    "INSERT INTO save_receipt_clock VALUES (1, ?) "
+                    "ON CONFLICT(singleton) DO UPDATE SET last_seen = max(last_seen, excluded.last_seen)",
+                    (now_ts,),
+                )
+                leg_rcpt.store(conn, leg_outcome)
+                conn.commit()
+            raw_leg_before = _step724_http_cold_state(db_path, legacy_zid)[2][0]["outcome"]
+
+            # Recovery echoes historical stored outcome verbatim
+            st_rl, pay_rl = _post_json(
+                env.port, "/session/save-receipt",
+                {"session_zid": legacy_zid, "language": "de", "save_request_id": leg_req_id,
+                 "deltas": leg_orig_deltas},
+            )
+            assert st_rl == 200 and pay_rl.get("data", pay_rl) == {"status": "committed", "result": leg_outcome}
+            assert _drain(ch_leg) == []
+
+            # Substituting old selector 'Haus' is rejected even against legacy-echo receipt
+            st_lh, pay_lh = _post_json(
+                env.port, "/session/save",
+                {
+                    "session_zid": legacy_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'f' * 32}",
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "_delete", "value": False, "restore_receipt": leg_req_id,
+                    }],
+                },
+            )
+            assert st_lh == 409 and pay_lh.get("error_code") == "ROW_STALE"
+            assert _drain(ch_leg) == []
+
+            # Restoring with actual deletion-time lemma 'Heim' succeeds without rewriting stored receipt
+            st_lm, pay_lm = _post_json(
+                env.port, "/session/save",
+                {
+                    "session_zid": legacy_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'0' * 31}1",
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "column": "_delete", "value": False, "restore_receipt": leg_req_id,
+                    }],
+                },
+            )
+            assert st_lm == 200, (st_lm, pay_lm)
+            assert len(_drain(ch_leg)) == 1
+            leg_words_after, leg_ov_after, leg_rcpts_after = _step724_http_cold_state(db_path, legacy_zid)
+            assert leg_words_after == [dict(leg_haus, lemma="Heim"), leg_baum]
+            assert leg_ov_after == [(1, 0)]
+            assert [r["outcome"] for r in leg_rcpts_after if r["request_id"] == leg_req_id] == [raw_leg_before]
+        finally:
+            events.EventDispatcher.get_instance().unregister(ord_zid, ch_ord)
+            events.EventDispatcher.get_instance().unregister(legacy_zid, ch_leg)
+
+
+def test_step724_phase2_r2_http_renamed_deletion_receipts_and_controls(tmp_path: Path) -> None:
+    """Step 7.24 Phase 2 (R2a, R2b, R2e, R2g): HTTP Save/receipt/SSE parity for renamed deletions."""
+    import copy
+    import sqlite3
+
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        ord_zid = "20261227112101"
+        rcpt_zid = "20261227112102"
+        other_zid = "20261227112103"
+        beim_zid = "20261227112104"
+        now_ts = int(time.time())
+
+        haus_baum_rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "1"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        for owner in (ord_zid, rcpt_zid, other_zid):
+            _step724_http_seed_session(env, owner, haus_baum_rows)
+            assert env.adapter.update_word_selection(
+                owner, 0, 0, True, target_sentence_idx=1, overview=True
+            ) is True
+
+        _step724_http_seed_session(
+            env,
+            beim_zid,
+            [
+                ["0", "Beim", "bei", "pri", "1", "Beim.", "Pri.", "", "", "1"],
+                ["0", "Beim", "der", "art", "1", "Beim.", "Pri.", "", "", "0"],
+                ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+            ],
+        )
+        assert env.adapter.update_word_selection(
+            beim_zid, 0, 0, True, target_sentence_idx=1, target_lemma="bei", overview=True
+        ) is True
+
+        ch_ord = events.EventDispatcher.get_instance().register(ord_zid)
+        ch_rcpt = events.EventDispatcher.get_instance().register(rcpt_zid)
+        ch_beim = events.EventDispatcher.get_instance().register(beim_zid)
+        try:
+            # 1. Ordinary HTTP /session/save (no save_request_id) -- R2a
+            ord_before, _, _ = _step724_http_cold_state(db_path, ord_zid)
+            ord_haus = [w for w in ord_before if w["lemma"] == "Haus"][0]
+            ord_baum = [w for w in ord_before if w["lemma"] == "Baum"][0]
+            ord_deltas = [
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordSource", "value": "Heim"},
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordDestination", "value": "zhilishche"},
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "_delete", "value": True},
+            ]
+            st_o1, pay_o1 = _post_json(
+                env.port, "/session/save", {"session_zid": ord_zid, "language": "de", "deltas": ord_deltas}
+            )
+            assert st_o1 == 200, (st_o1, pay_o1)
+            res_o1 = pay_o1.get("data", pay_o1)
+            evs_o1 = _drain(ch_ord)
+            assert len(evs_o1) == 1
+            assert [d["target_lemma"] for d in evs_o1[0]["deltas"]] == ["Haus", "Haus", "Haus"]
+            del_o1 = res_o1["deleted_rows"][0]
+            assert del_o1["target_lemma"] == "Heim"
+            assert del_o1["restore"][0]["id"] == ord_haus["id"]
+            assert del_o1["restore"][0]["lemma"] == "Heim"
+            assert del_o1["restore"][0].get("_overview_selected") is True
+
+            # Direct HTTP Undo reversing ONLY deletion flag
+            st_o2, pay_o2 = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": ord_zid, "language": "de", "fingerprint": res_o1["fingerprint"],
+                    "deltas": [dict(del_o1, value=False)],
+                },
+            )
+            assert st_o2 == 200, (st_o2, pay_o2)
+            assert len(_drain(ch_ord)) == 1
+            ord_after, ord_ov_after, _ = _step724_http_cold_state(db_path, ord_zid)
+            assert ord_after == [dict(ord_haus, lemma="Heim", word_destination="zhilishche"), ord_baum]
+            assert ord_ov_after == [(1, 0)]
+
+            # 2. Identified HTTP /session/save + /session/save-receipt + duplicate + restore_receipt -- R2b/R2g
+            rcpt_before, _, _ = _step724_http_cold_state(db_path, rcpt_zid)
+            rcpt_haus = [w for w in rcpt_before if w["lemma"] == "Haus"][0]
+            rcpt_baum = [w for w in rcpt_before if w["lemma"] == "Baum"][0]
+            req_del = f"{now_ts:010d}-{'1' * 32}"
+            rcpt_deltas = [
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "WordSource", "value": "Heim"},
+                {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                 "column": "_delete", "value": True},
+            ]
+            del_body = {
+                "session_zid": rcpt_zid, "language": "de", "save_request_id": req_del,
+                "deltas": copy.deepcopy(rcpt_deltas),
+            }
+            st_r1, pay_r1 = _post_json(env.port, "/session/save", del_body)
+            assert st_r1 == 200, (st_r1, pay_r1)
+            res_r1 = pay_r1.get("data", pay_r1)
+            evs_r1 = _drain(ch_rcpt)
+            assert len(evs_r1) == 1
+            assert [d["target_lemma"] for d in evs_r1[0]["deltas"]] == ["Haus", "Haus"]
+            del_r1 = res_r1["deleted_rows"][0]
+            assert "row_id" not in del_r1
+            assert del_r1["target_lemma"] == "Heim"
+            assert del_r1["restore"][0]["id"] == rcpt_haus["id"]
+            assert del_r1["restore"][0]["lemma"] == "Heim"
+            assert del_r1["restore"][0].get("_overview_selected") is True
+
+            words_del, ov_del, rcpts_del = _step724_http_cold_state(db_path, rcpt_zid)
+            assert words_del == [rcpt_baum] and ov_del == []
+            assert len(rcpts_del) == 1 and json.loads(rcpts_del[0]["outcome"]) == res_r1
+
+            # Committed lookup and exact duplicate submit return stored outcome once with zero extra events
+            st_lk, pay_lk = _post_json(env.port, "/session/save-receipt", del_body)
+            assert st_lk == 200 and pay_lk.get("data", pay_lk) == {"status": "committed", "result": res_r1}
+            assert _drain(ch_rcpt) == []
+            st_dup, pay_dup = _post_json(env.port, "/session/save", del_body)
+            assert st_dup == 200 and pay_dup.get("data", pay_dup) == res_r1
+            assert _drain(ch_rcpt) == []
+
+            # R2g adverse controls while deleted: zero partial mutations, receipts, revision bumps, or events
+            rev_del = env.arbiter._session_revisions.get(rcpt_zid, 0)
+            valid_baum_edit = {
+                "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                "column": "WordDestination", "value": "must-rollback",
+            }
+            # Seed an expired receipt for rcpt_zid and a valid committed receipt on other_zid
+            other_req = f"{now_ts:010d}-{'2' * 32}"
+            st_oth, _ = _post_json(
+                env.port, "/session/save",
+                {
+                    "session_zid": other_zid, "language": "de", "save_request_id": other_req,
+                    "deltas": [
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                         "column": "WordSource", "value": "Heim"},
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                         "column": "_delete", "value": True},
+                    ],
+                },
+            )
+            assert st_oth == 200
+            exp_req = f"{(now_ts - 90000):010d}-{'3' * 32}"
+            with sqlite3.connect(str(db_path)) as conn:
+                conn.execute(
+                    "INSERT INTO save_receipts VALUES (?, ?, ?, ?, ?)",
+                    (exp_req, rcpt_zid, "d" * 64, now_ts - 10, json.dumps(res_r1)),
+                )
+                conn.commit()
+            _, _, rcpts_with_exp = _step724_http_cold_state(db_path, rcpt_zid)
+
+            adverse_cases = [
+                # Reused request_id with different payload (digest mismatch)
+                (409, "ROW_STALE", dict(del_body, deltas=[{
+                    "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                    "column": "_delete", "value": True,
+                }])),
+                # Reused request_id with different session_zid
+                (409, "ROW_STALE", dict(del_body, session_zid=other_zid)),
+                # restore_receipt with old lemma "Haus"
+                (409, "ROW_STALE", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'4' * 32}",
+                    "deltas": [valid_baum_edit, {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "_delete", "value": False, "restore_receipt": req_del,
+                    }],
+                }),
+                # Mixed restore + restore_receipt
+                (400, "INVALID_PAYLOAD", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'5' * 32}",
+                    "deltas": [valid_baum_edit, {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "column": "_delete", "value": False, "restore_receipt": req_del,
+                        "restore": del_r1["restore"],
+                    }],
+                }),
+                # Contradictory word_id on restore_receipt
+                (400, "INVALID_PAYLOAD", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'6' * 32}",
+                    "deltas": [valid_baum_edit, {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "word_id": int(rcpt_baum["id"]), "column": "_delete", "value": False,
+                        "restore_receipt": req_del,
+                    }],
+                }),
+                # restore_receipt without save_request_id
+                (400, "INVALID_PAYLOAD", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "deltas": [valid_baum_edit, {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "column": "_delete", "value": False, "restore_receipt": req_del,
+                    }],
+                }),
+                # restore_receipt from another session
+                (409, "ROW_STALE", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'7' * 32}",
+                    "deltas": [valid_baum_edit, {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "column": "_delete", "value": False, "restore_receipt": other_req,
+                    }],
+                }),
+                # restore_receipt referencing expired receipt
+                (409, "ROW_STALE", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'8' * 32}",
+                    "deltas": [valid_baum_edit, {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "column": "_delete", "value": False, "restore_receipt": exp_req,
+                    }],
+                }),
+                # Blank post-rename qualified delete fails before commit with zero receipt/event
+                (400, "INVALID_PAYLOAD", {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'9' * 32}",
+                    "deltas": [
+                        {"row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                         "column": "WordSource", "value": "   "},
+                        {"row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                         "column": "_delete", "value": True},
+                    ],
+                }),
+            ]
+            for exp_st, exp_code, bad_pay in adverse_cases:
+                st_b, pay_b = _post_json(env.port, "/session/save", bad_pay)
+                assert st_b == exp_st and pay_b.get("error_code") == exp_code, (
+                    exp_st, exp_code, st_b, pay_b, bad_pay
+                )
+                w_now, ov_now, rcpts_now = _step724_http_cold_state(db_path, rcpt_zid)
+                assert w_now == [rcpt_baum] and ov_now == []
+                assert [r["request_id"] for r in rcpts_now if r["request_id"] != exp_req] == [req_del]
+                assert env.arbiter._session_revisions.get(rcpt_zid, 0) == rev_del
+                assert _drain(ch_rcpt) == []
+            assert len(rcpts_with_exp) == 2
+
+            # Positive R2b Undo via restore_receipt ONLY (target_lemma="Heim", no inline restore)
+            req_undo = f"{now_ts:010d}-{'a' * 32}"
+            st_u1, pay_u1 = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": rcpt_zid, "language": "de", "save_request_id": req_undo,
+                    "fingerprint": res_r1["fingerprint"],
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": del_r1["sentence_idx"],
+                        "token_order": del_r1["token_order"], "target_lemma": del_r1["target_lemma"],
+                        "column": "_delete", "value": False, "restore_receipt": req_del,
+                    }],
+                },
+            )
+            assert st_u1 == 200, (st_u1, pay_u1)
+            assert len(_drain(ch_rcpt)) == 1
+            rcpt_after, rcpt_ov_after, _ = _step724_http_cold_state(db_path, rcpt_zid)
+            assert rcpt_after == [dict(rcpt_haus, lemma="Heim"), rcpt_baum]
+            assert rcpt_ov_after == [(1, 0)]
+
+            # Replacement-word guard: replaying restore_receipt when Heim already occupies (1, 0) -> 409
+            st_rep, pay_rep = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": rcpt_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'b' * 32}",
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                        "column": "_delete", "value": False, "restore_receipt": req_del,
+                    }],
+                },
+            )
+            assert st_rep == 409 and pay_rep.get("error_code") == "ROW_STALE"
+            assert _drain(ch_rcpt) == []
+
+            # 3. Shared-token Beim over HTTP with save_request_id + restore_receipt (R2e + R2b)
+            beim_0, beim_ov_0, _ = _step724_http_cold_state(db_path, beim_zid)
+            assert beim_ov_0 == [(1, 0, "bei")]
+            bei_0 = [w for w in beim_0 if w["lemma"] == "bei"][0]
+            der_0 = [w for w in beim_0 if w["lemma"] == "der"][0]
+            baum_0 = [w for w in beim_0 if w["lemma"] == "Baum"][0]
+
+            beim_req_del = f"{now_ts:010d}-{'c' * 32}"
+            st_bd, pay_bd = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": beim_zid, "language": "de", "save_request_id": beim_req_del,
+                    "deltas": [
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+                         "column": "WordSource", "value": "an"},
+                        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "bei",
+                         "column": "_delete", "value": True},
+                    ],
+                },
+            )
+            assert st_bd == 200, (st_bd, pay_bd)
+            res_bd = pay_bd.get("data", pay_bd)
+            assert len(_drain(ch_beim)) == 1
+            assert res_bd["deleted_rows"][0]["target_lemma"] == "an"
+            st_bu, pay_bu = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": beim_zid, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'d' * 32}",
+                    "fingerprint": res_bd["fingerprint"],
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": res_bd["deleted_rows"][0]["target_lemma"],
+                        "column": "_delete", "value": False, "restore_receipt": beim_req_del,
+                    }],
+                },
+            )
+            assert st_bu == 200, (st_bu, pay_bu)
+            assert len(_drain(ch_beim)) == 1
+            beim_after, beim_ov_after, _ = _step724_http_cold_state(db_path, beim_zid)
+            assert beim_after == [dict(bei_0, lemma="an"), der_0, baum_0]
+            assert beim_ov_after == [(1, 0, "an")]
+        finally:
+            events.EventDispatcher.get_instance().unregister(ord_zid, ch_ord)
+            events.EventDispatcher.get_instance().unregister(rcpt_zid, ch_rcpt)
+            events.EventDispatcher.get_instance().unregister(beim_zid, ch_beim)
