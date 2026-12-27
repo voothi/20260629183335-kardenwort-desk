@@ -3451,20 +3451,36 @@ def validate_optional_trace_id(
     return raw
 
 
-_REDACT_URL_TOKEN_PARAM_RE = re.compile(
-    r'([?&#](?:token|api_token|api_key)=)([^&#\s"\']+)',
+_REDACT_URL_USERINFO_RE = re.compile(
+    r'(https?://)([^/\s"\'<>?#]+)@',
     re.IGNORECASE,
 )
-_REDACT_BEARER_TOKEN_RE = re.compile(
-    r'\b(authorization\s*[:=]\s*)?(bearer\s+)([^\s"\',;]+)',
+_REDACT_URL_TOKEN_PARAM_RE = re.compile(
+    r'([?&#](?:token|api[-_]?token|api[-_]?key|auth[-_]?key|access[-_]?key'
+    r'|private[-_]?key|access[-_]?token|password|secret)=)([^&#\s"\'\\]+)',
+    re.IGNORECASE,
+)
+_REDACT_ESC_DQ_VAL = r'\\"(?:\\\\(?:\\\\|\\"|[^\\"\r\n])|\\[^\\"\r\n]|[^\\"\r\n])*(?:\\")?'
+_REDACT_ESC_SQ_VAL = r"\\'(?:\\\\(?:\\\\|\\'|[^\\'\r\n])|\\[^\\'\r\n]|[^\\'\r\n])*(?:\\')?"
+_REDACT_DQ_VAL = r'"(?:\\[^\r\n]|[^\\"\r\n])*\\?"?'
+_REDACT_SQ_VAL = r"'(?:\\[^\r\n]|[^\\'\r\n])*\\?'?"
+_REDACT_KV_QUOTED_VAL = rf'(?:{_REDACT_ESC_DQ_VAL}|{_REDACT_ESC_SQ_VAL}|{_REDACT_DQ_VAL}|{_REDACT_SQ_VAL})'
+_REDACT_AUTH_HEADER_RE = re.compile(
+    r'\b(authorization)(\\?["\']?\s*[:=]\s*)'
+    rf'(?:((?:bearer|basic|deepl-auth-key|token)\s+)?(?:{_REDACT_KV_QUOTED_VAL}|[^\s"\',;\\]+))',
+    re.IGNORECASE,
+)
+_REDACT_STANDALONE_AUTH_RE = re.compile(
+    rf'\b((?:bearer|deepl-auth-key)\s+)(?:{_REDACT_KV_QUOTED_VAL}|[^\s"\',;\\]+)',
     re.IGNORECASE,
 )
 _REDACT_SECRET_KV_RE = re.compile(
-    r'''\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|password|secret)\b'''
-    r'''(["']?\s*[:=]\s*)(?:"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;&#"']+)''',
+    r'\b(x-api-token|x-api-key|api[-_]?key|api[-_]?token|auth[-_]?key'
+    r'|access[-_]?key|private[-_]?key|access[-_]?token|password|secret)\b'
+    rf'(\\?["\']?\s*[:=]\s*)(?:{_REDACT_KV_QUOTED_VAL}|[^\s,;&#"\']+)',
     re.IGNORECASE,
 )
-_REDACT_POSIX_ROOTS = r'/(?:home|Users|tmp|var|etc|opt|usr|mnt|srv|private)/'
+_REDACT_POSIX_ROOTS = r'/(?:home|Users|root|tmp|var|etc|opt|usr|mnt|srv|private)/'
 _REDACT_PATH_END_BOUND = r'(?=$|[\s\'",;)\]:]|\.(?:$|[\s\'",;)\]]))'
 _REDACT_PATH_EXT_STOP = r'\.[A-Za-z0-9]{1,10}' + _REDACT_PATH_END_BOUND
 _REDACT_PATH_DIR_GUARD = rf'(?!{_REDACT_PATH_EXT_STOP}|(?i:\bhttps?/)|\s[/\\])'
@@ -3481,11 +3497,14 @@ _REDACT_PRIVATE_TAIL_EXT = (
 _REDACT_PRIVATE_TAIL_PLAIN = r'[^\s\'",;)\]]*'
 
 _REDACT_UNC_PATH_RE = re.compile(
-    r'(?<=")(?:\\\\|(?<![A-Za-z0-9_:])//)(?:[?.][/\\])?[^"\r\n]+(?=")'
-    r"|(?<=')(?:\\\\|(?<![A-Za-z0-9_:])//)(?:[?.][/\\])?[^'\r\n]+(?=')"
-    rf'|\\\\[?.][/\\][A-Za-z]:[/\\](?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
-    rf'|\\\\[?.][/\\]UNC[/\\][^\s/\\:*?"<>|\r\n\'",;)]+[/\\]'
+    r'(?<=")(?:\\\\|(?<![A-Za-z0-9_:])//|\\\?\?[/\\])(?:[?.][/\\])?[^"\r\n]+(?=")'
+    r"|(?<=')(?:\\\\|(?<![A-Za-z0-9_:])//|\\\?\?[/\\])(?:[?.][/\\])?[^'\r\n]+(?=')"
+    rf'|(?:\\\\[?.]|\\\?\?)[/\\][A-Za-z]:[/\\]'
     rf'(?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
+    rf'|(?:\\\\[?.]|\\\?\?)[/\\]UNC[/\\][^\s/\\:*?"<>|\r\n\'",;)]+[/\\]'
+    rf'(?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
+    rf'|\\\?\?[/\\][^\s/\\:*?"<>|\r\n\'",;)]+(?:[/\\](?:{_REDACT_WIN_DIR_SEG})*'
+    rf'(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN}))?'
     rf'|(?:\\\\|(?<![A-Za-z0-9_:])//)[^\s/\\:*?"<>|\r\n\'",;)]+[/\\]'
     rf'(?:{_REDACT_WIN_DIR_SEG})*(?:{_REDACT_WIN_FILE_EXT}|{_REDACT_WIN_FILE_PLAIN})'
 )
@@ -3510,11 +3529,17 @@ _REDACT_POSIX_PATH_RE = re.compile(
 )
 
 
+def _replace_auth_header(match: re.Match[str]) -> str:
+    scheme = match.group(3) or ""
+    return f"{match.group(1)}{match.group(2)}{scheme}[REDACTED]"
+
+
 def redact_url_tokens(text: Any) -> str:
-    """Redact query-string token/api_token/api_key parameter values while preserving URL structure."""
+    """Redact URL userinfo and sensitive query-string parameter values while preserving URL structure."""
     if not text:
         return ""
-    return _REDACT_URL_TOKEN_PARAM_RE.sub(r'\1[REDACTED]', str(text))
+    redacted = _REDACT_URL_USERINFO_RE.sub(r'\1[REDACTED]@', str(text))
+    return _REDACT_URL_TOKEN_PARAM_RE.sub(r'\1[REDACTED]', redacted)
 
 
 def _redact_literal_secrets(text: str, secrets: Sequence[str]) -> str:
@@ -3529,11 +3554,12 @@ def _redact_literal_secrets(text: str, secrets: Sequence[str]) -> str:
 
 
 def redact_sensitive_text(text: Any, secrets: Sequence[str] = ()) -> str:
-    """Single-owner URL-safe redaction of secrets, Bearer tokens, UNC/Windows/POSIX, and private export paths."""
+    """Single-owner URL-safe redaction of secrets, auth headers, UNC/NT/Windows/POSIX, and private export paths."""
     if not text:
         return ""
     redacted = redact_url_tokens(text)
-    redacted = _REDACT_BEARER_TOKEN_RE.sub(lambda m: f"{m.group(1) or ''}{m.group(2)}[REDACTED]", redacted)
+    redacted = _REDACT_AUTH_HEADER_RE.sub(_replace_auth_header, redacted)
+    redacted = _REDACT_STANDALONE_AUTH_RE.sub(r'\1[REDACTED]', redacted)
     redacted = _REDACT_SECRET_KV_RE.sub(r'\1\2[REDACTED]', redacted)
     redacted = _REDACT_UNC_PATH_RE.sub('[PATH]', redacted)
     redacted = _REDACT_WIN_PATH_RE.sub('[PATH]', redacted)

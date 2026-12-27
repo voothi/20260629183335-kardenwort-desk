@@ -8687,3 +8687,199 @@ def test_step723_phase8g_sec8f2_sec8f4_sec8f5_render_tsv_ads_cache_companion_and
     assert trans_out.exists() and trans_out.read_text(encoding="utf-8") == "Kot."
     assert desk._resolve_render_read_translation_txt(False, res_dir, "20261227000001", "cat", "ru") == trans_out
     assert desk._resolve_render_read_translation_txt(False, res_dir, "../escape", "cat", "ru") is None
+
+
+def test_step723_phase8i_sec8h1_sec8h3_render_tsv_private_storage_hardlink_preview_and_render_io_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8I (SEC-8H-1, SEC-8H-3, SEC-8H-I1/I2): Private storage, hardlink, preview, & render I/O."""
+    import configparser
+    import os
+    import stat
+    from types import SimpleNamespace
+    import kardenwort_controller as controller
+    import kardenwort_desk as desk
+    import kardenwort_export_publication as ep
+
+    ws_root = tmp_path / "ws_8i"
+    res_dir = ws_root / "results"
+    fav_dir = ws_root / "favorites"
+    res_dir.mkdir(parents=True)
+    fav_dir.mkdir(parents=True)
+
+    m_p = res_dir / "_kardenwort_exports" / ".m" / "p"
+    m_p.mkdir(parents=True)
+    kwmeta = m_p / "abcd1234.kwmeta"
+    kwmeta.write_text("{}", encoding="utf-8")
+    det_dir = res_dir / "_kardenwort_exports" / "detached_import" / "op_1_abc"
+    det_dir.mkdir(parents=True)
+    det_tsv = det_dir / "20261227000001-cat.en.tsv"
+    det_tsv.write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\tWordDestination\tDeskSelected\n"
+        "0\t1\tCat.\tCat\tKot\t1\n",
+        encoding="utf-8",
+    )
+    legit_tsv = res_dir / "20261227000001-cat.en.tsv"
+    legit_tsv.write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\tWordDestination\tDeskSelected\n"
+        "0\t1\tCat.\tCat\tKot\t1\n",
+        encoding="utf-8",
+    )
+    legit_txt = res_dir / "20261227000001-cat.en.txt"
+    legit_txt.write_text("Cat.", encoding="utf-8")
+    outside_tsv = ws_root / "outside.tsv"
+    outside_tsv.write_text("OUTSIDE", encoding="utf-8")
+    hardlinked_tsv = res_dir / "20261227000099-hl.en.tsv"
+    os.link(outside_tsv, hardlinked_tsv)
+
+    rp = {
+        "results_dir": str(res_dir),
+        "generated_results_dir": str(res_dir),
+        "favorites_dir": str(fav_dir),
+        "kardenwort_workspace": str(ws_root),
+        "anki_mapping_file": str(ROOT_DIR / "anki-mapping.ini"),
+        "storage_backend": "tsv",
+    }
+
+    # 1. SEC-8H-1: Reject private _kardenwort_exports, non-.tsv, trailing dot/space/sep, unsafe parent segs (0 lstats)
+    lstat_calls: list[str] = []
+    lstat_overrides: dict[str, Any] = {}
+    orig_lstat = ep._lstat_or_missing
+
+    def _spy_lstat(path_arg: Path, *, label: str):
+        norm_key = os.path.normcase(os.path.abspath(str(path_arg)))
+        lstat_calls.append(str(path_arg))
+        if norm_key in lstat_overrides:
+            return lstat_overrides[norm_key]
+        return orig_lstat(path_arg, label=label)
+
+    monkeypatch.setattr(ep, "_lstat_or_missing", _spy_lstat)
+    for bad_tsv in (
+        str(kwmeta),
+        str(det_tsv),
+        "_kardenwort_exports/detached_import/op_1_abc/20261227000001-cat.en.tsv",
+        "_KARDENWORT_EXPORTS/20261227000001-cat.en.tsv",
+        str(legit_txt),
+        f"{legit_tsv.name}.",
+        f"{legit_tsv.name} ",
+        f"{legit_tsv.name}/",
+        f"sub./{legit_tsv.name}",
+        f"sub /{legit_tsv.name}",
+        f"{res_dir}\\sub.\\{legit_tsv.name}",
+    ):
+        with pytest.raises(desk.StructuredError) as r_err:
+            controller._validate_http_render_tsv(bad_tsv, rp, None)
+        assert r_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD, bad_tsv
+    assert lstat_calls == [], lstat_calls
+
+    # Hardlinked TSV rejected with INVALID_STATE; valid regular TSV inside results_dir accepted
+    with pytest.raises(desk.StructuredError) as hl_err:
+        controller._validate_http_render_tsv(hardlinked_tsv.name, rp, None)
+    assert hl_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert Path(controller._validate_http_render_tsv(legit_tsv.name, rp, None)).name == legit_tsv.name
+    assert Path(controller._validate_http_render_tsv(str(legit_tsv), rp, None)).name == legit_tsv.name
+
+    cfg = configparser.ConfigParser()
+    cfg["storage"] = {"backend": "tsv"}
+    cfg["settings"] = {"default_target_language": "ru", "save_translation_text": "true", "save_source_text": "true"}
+    cfg["triggers"] = {
+        "run_text_translation": "manual",
+        "run_lemma_base_translation": "manual",
+        "run_lemma_enrichment": "manual",
+    }
+    cfg["rendering"] = {"display_mode": "monolithic"}
+    cfg["sentences_mode"] = {"enabled": "false"}
+    cfg["wordfill"] = {"enabled": "false"}
+
+    # Defense-in-depth: _run_render_flow_impl refuses TSV-mode writes targeting _kardenwort_exports/
+    with pytest.raises(desk.StructuredError) as def_err:
+        desk._run_render_flow_impl(
+            "Cat.", "en", "20261227000001", "single", cfg, rp, tsv_path=str(det_tsv), spawn_children=False
+        )
+    assert def_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert not det_tsv.with_suffix(".txt").exists()
+
+    # 2. SEC-8H-3: read_only_preview=True normalizes read_only=True & writes zero files; hardlink/reparse writes fail
+    preloaded = {
+        "session_zid": "../escape_preview",
+        "headers": ["WordSource", "WordDestination"],
+        "data_rows": [["Cat", "Kot"]],
+        "comments": [],
+    }
+    before_tree = set(ws_root.rglob("*"))
+    preview_html = desk._run_render_flow_impl(
+        "PreviewEscaped!",
+        "en",
+        "../escape_preview",
+        "single",
+        cfg,
+        rp,
+        preloaded_bundle=preloaded,
+        read_only_preview=True,
+        spawn_children=False,
+    )
+    assert set(ws_root.rglob("*")) == before_tree
+    assert "PreviewEscaped!" in preview_html
+
+    outside_txt = ws_root / "outside_txt.txt"
+    outside_txt.write_text("ORIGINAL_OUTSIDE", encoding="utf-8")
+    hl_txt = res_dir / "20261227000099-hl.en.txt"
+    os.link(outside_txt, hl_txt)
+    with pytest.raises(desk.StructuredError) as hl_w1:
+        desk._resolve_contained_results_write_path(res_dir, hl_txt.name, label="source text")
+    assert hl_w1.value.error_code == desk.ErrorCode.INVALID_STATE
+    with pytest.raises(desk.StructuredError) as hl_w2:
+        desk._write_validated_render_source_txt(hl_txt, "CLOBBERED", "single", results_dir=res_dir)
+    assert hl_w2.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert outside_txt.read_text(encoding="utf-8") == "ORIGINAL_OUTSIDE"
+
+    # Missing source_text_path rejects redirected parent dir and results_dir escape before write_text
+    missing_txt = res_dir / "20261227000098-missing.en.txt"
+    lstat_overrides[os.path.normcase(os.path.abspath(str(res_dir)))] = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_dev=1, st_ino=55, st_size=0, st_mtime_ns=1
+    )
+    with pytest.raises(desk.StructuredError) as dir_err:
+        desk._write_validated_render_source_txt(missing_txt, "NOPE", "single", results_dir=res_dir)
+    assert dir_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert not missing_txt.exists()
+    lstat_overrides.clear()
+
+    with pytest.raises(desk.StructuredError) as esc_err:
+        desk._write_validated_render_source_txt(ws_root / "escaped.en.txt", "NOPE", "single", results_dir=res_dir)
+    assert esc_err.value.error_code == desk.ErrorCode.INVALID_PAYLOAD
+    assert not (ws_root / "escaped.en.txt").exists()
+
+    # 3. SEC-8H-I1 / SEC-8H-I2: fullmatch TTL, bounded translation_text_path, contained updates_dir & sibling TSVs
+    assert desk._find_contained_prepare_ttl_hit(res_dir, "20261227000099-cat.en.tsv\n../../evil", 3600) is None
+    assert desk._find_contained_prepare_ttl_hit(res_dir, "20261227000099-cat.en.tsv", 3600) == legit_tsv
+
+    trans_txt = res_dir / "20261227000001-cat.ru.txt"
+    trans_txt.write_text("Kot.\n", encoding="utf-8")
+    assert desk._read_contained_render_translation_lines(trans_txt, res_dir) == ["Kot."]
+    monkeypatch.setattr(desk, "MAX_COMPANION_SOURCE_TXT_BYTES", 8)
+    trans_txt.write_text("X" * 32, encoding="utf-8")
+    with pytest.raises(desk.StructuredError) as trans_cap_err:
+        desk._read_contained_render_translation_lines(trans_txt, res_dir)
+    assert trans_cap_err.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    updates_dir = res_dir / "20261227000001-cat.en.updates"
+    updates_dir.mkdir()
+    upd_js = updates_dir / "01.js"
+    upd_js.write_text('{"stage": "finished"}', encoding="utf-8")
+    monkeypatch.setattr(desk, "MAX_COMPANION_SOURCE_TXT_BYTES", 1024)
+    assert desk._has_finished_update_js(updates_dir) is True
+    lstat_overrides[os.path.normcase(os.path.abspath(str(updates_dir)))] = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_dev=1, st_ino=77, st_size=0, st_mtime_ns=1
+    )
+    assert desk._has_finished_update_js(updates_dir) is False
+    lstat_overrides.clear()
+
+    sib_tsv = res_dir / "20261227000002-child.en.tsv"
+    sib_tsv.write_text("WordSource\nDog\n", encoding="utf-8")
+    # Skips hardlinked 20261227000099-hl.en.tsv and symlinked siblings while keeping real sibling
+    assert desk._iter_contained_sibling_tsvs(legit_tsv, "202612270000") == [sib_tsv]
+    lstat_overrides[os.path.normcase(os.path.abspath(str(sib_tsv)))] = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_dev=1, st_ino=78, st_size=12, st_mtime_ns=1
+    )
+    assert desk._iter_contained_sibling_tsvs(legit_tsv, "202612270000") == []
+    lstat_overrides.clear()

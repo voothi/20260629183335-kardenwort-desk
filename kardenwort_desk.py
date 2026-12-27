@@ -4492,8 +4492,13 @@ class TsvStorageAdapter(StorageAdapter):
                 raise _structured_from_export_pub(pub_err) from pub_err
             return
 
-        if path.exists():
-            existing_bytes = path.read_bytes()
+        existing_path = _validate_existing_source_path(path, label="working TSV")
+        if existing_path is not None:
+            existing_bytes = _read_stat_bounded_source_bytes(
+                existing_path,
+                max_bytes=export_publication.MAX_EXISTING_DEST_READ_BYTES,
+                label="working TSV",
+            )
             if purpose != tsv_contracts.TSV_WRITE_PURPOSE_TRANSFER and not allow_transfer_overwrite:
                 try:
                     existing_info = tsv_contracts.classify_tsv_bytes(
@@ -4561,10 +4566,18 @@ class TsvStorageAdapter(StorageAdapter):
     ) -> Tuple[List[str], List[str], List[List[str]]]:
         set_max_csv_field_size_limit()
         path = Path(tsv_path)
+        validated = _validate_existing_source_path(path, label="TSV")
+        if validated is None:
+            raise FileNotFoundError(f"TSV file not found: {path}")
+        raw_bytes = _read_stat_bounded_source_bytes(
+            validated,
+            max_bytes=export_publication.MAX_EXISTING_DEST_READ_BYTES,
+            label="TSV",
+        )
         try:
             raw_text = tsv_contracts.decode_strict_utf8(
-                path.read_bytes(),
-                label=f"TSV file '{path.name}'",
+                raw_bytes,
+                label=f"TSV file '{validated.name}'",
                 error_code="INVALID_STATE",
             )
             return tsv_contracts.parse_logical_tsv_stream(raw_text)
@@ -10051,15 +10064,19 @@ def _classify_tsv_source_file(
     mapping: Any = None,
 ) -> Dict[str, Any]:
     path = Path(tsv_path)
-    try:
-        raw_bytes = path.read_bytes()
-    except OSError as exc:
-        raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to read working TSV '{path.name}': {exc}") from exc
+    validated = _validate_existing_source_path(path, label="working TSV")
+    if validated is None:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Failed to read working TSV '{path.name}': file not found")
+    raw_bytes = _read_stat_bounded_source_bytes(
+        validated,
+        max_bytes=export_publication.MAX_EXISTING_DEST_READ_BYTES,
+        label="working TSV",
+    )
     try:
         return tsv_contracts.classify_tsv_bytes(
             raw_bytes,
             mapping=mapping,
-            label=f"TSV file '{path.name}'",
+            label=f"TSV file '{validated.name}'",
         )
     except tsv_contracts.TsvContractError as err:
         code = ErrorCode.INVALID_PAYLOAD if err.error_code == "INVALID_PAYLOAD" else ErrorCode.INVALID_STATE
@@ -10478,8 +10495,72 @@ def _validate_lookup_identity(
     return clean_zid, str(clean_lang), clean_target
 
 
+def _is_private_export_path(path: Path) -> bool:
+    export_dir_lower = tsv_contracts.EXPORT_SUBDIR_NAME.lower()
+    if any(seg.lower() == export_dir_lower for seg in path.parts):
+        return True
+    try:
+        real_parts = Path(os.path.realpath(str(path))).parts
+    except (OSError, ValueError):
+        return True
+    return any(seg.lower() == export_dir_lower for seg in real_parts)
+
+
+def _reject_private_export_path(path: Path, *, label: str) -> None:
+    if _is_private_export_path(path):
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Refusing {label} targeting private export storage '{tsv_contracts.EXPORT_SUBDIR_NAME}'.",
+        )
+
+
+def _assert_valid_writable_parent(parent_dir: Path, *, label: str, require_exists: bool) -> Path:
+    raw = str(parent_dir)
+    if "\x00" in raw:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Invalid {label} parent path containing NUL byte.")
+    parent_abs = Path(os.path.abspath(raw))
+    try:
+        parent_st = export_publication._lstat_or_missing(parent_abs, label=f"{label} parent")
+    except export_publication.ExportPublicationError as exc:
+        raise _structured_from_export_pub(exc) from exc
+    if parent_st is None:
+        if require_exists:
+            raise StructuredError(ErrorCode.INVALID_STATE, f"Missing parent directory for {label}.")
+        return parent_abs
+    if not export_publication._is_valid_real_dir(parent_st):
+        raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} inside redirected parent directory.")
+    return parent_abs
+
+
+def _assert_unshared_writable_file_stat(target_abs: Path, *, label: str) -> Optional[os.stat_result]:
+    try:
+        st = export_publication._lstat_or_missing(target_abs, label=label)
+    except export_publication.ExportPublicationError as exc:
+        raise _structured_from_export_pub(exc) from exc
+    if st is None:
+        return None
+    if not export_publication._is_valid_real_reg(st) or getattr(st, "st_nlink", 1) != 1:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Refusing {label} through symlink, hardlink, or non-regular file.",
+        )
+    return st
+
+
+def _check_optional_write_root_containment(target_abs: Path, results_dir: Any, *, label: str) -> None:
+    if results_dir is None:
+        return
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    if root_pair is None or _is_contained_in_results_root(root_pair[1], target_abs) is None:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Refusing {label} path escaping results directory.")
+
+
 def _validate_results_write_filename(results_dir: Any, filename: str, label: str) -> Tuple[Path, Path, Path]:
-    if not isinstance(filename, str) or not bundle_contracts.is_safe_path_component(filename, max_len=255):
+    if (
+        not isinstance(filename, str)
+        or not bundle_contracts.is_safe_path_component(filename, max_len=255)
+        or filename.lower() == tsv_contracts.EXPORT_SUBDIR_NAME.lower()
+    ):
         raise StructuredError(
             ErrorCode.INVALID_PAYLOAD,
             f"Refusing unsafe {label} filename {tsv_contracts.bounded_diag(filename)}.",
@@ -10496,14 +10577,11 @@ def _validate_results_write_filename(results_dir: Any, filename: str, label: str
 
 def _resolve_contained_results_write_path(results_dir: Any, filename: str, *, label: str) -> Path:
     results_real, cand_abs, cand_raw = _validate_results_write_filename(results_dir, filename, label)
+    _assert_valid_writable_parent(cand_abs.parent, label=label, require_exists=False)
     if _is_contained_in_results_root(results_real, cand_abs) is None:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Refusing {label} path escaping results directory.")
-    try:
-        st = export_publication._lstat_or_missing(cand_abs, label=label)
-    except export_publication.ExportPublicationError as exc:
-        raise _structured_from_export_pub(exc) from exc
-    if st is not None and not export_publication._is_valid_real_reg(st):
-        raise StructuredError(ErrorCode.INVALID_STATE, f"Refusing {label} through symlink or non-regular file.")
+    _reject_private_export_path(cand_abs, label=label)
+    _assert_unshared_writable_file_stat(cand_abs, label=label)
     return cand_raw
 
 
@@ -10559,7 +10637,7 @@ def _find_contained_prepare_ttl_hit(
 ) -> Optional[Path]:
     if ttl_seconds <= 0:
         return None
-    m = re.match(r"^\d{14}-(.+)", cache_key)
+    m = re.fullmatch(r"\d{14}-(.+)", cache_key)
     if not m or not _is_safe_results_lookup_token(m.group(1)):
         return None
     root_pair = _resolve_results_root_for_lookup(results_dir)
@@ -10581,7 +10659,7 @@ def _check_existing_contained_working_tsv(
         st = os.lstat(verified)
     except OSError:
         return None
-    if ttl_seconds <= 0 or (time.time() - st.st_mtime) <= ttl_seconds:
+    if export_publication._is_valid_real_reg(st) and (ttl_seconds <= 0 or (time.time() - st.st_mtime) <= ttl_seconds):
         return verified
     return None
 
@@ -10664,21 +10742,103 @@ def _resolve_tsv_render_working_path(
     language: str,
     *,
     read_only_preview: bool = False,
+    read_only: bool = False,
 ) -> Path:
+    is_ro = bool(read_only or read_only_preview)
     if tsv_path:
-        return Path(tsv_path)
+        cand = Path(tsv_path)
+        if not is_ro:
+            _reject_private_export_path(cand, label="working TSV")
+        return cand
     filename = f"{zid}-{slug}.{language}.tsv"
-    if read_only_preview:
+    if is_ro:
         return Path(results_dir) / filename
     return _resolve_contained_results_write_path(results_dir, filename, label="working TSV")
 
 
-def _write_validated_render_source_txt(source_text_path: Optional[Path], text: str, eff_mode: str) -> None:
+def _write_validated_render_source_txt(
+    source_text_path: Optional[Path],
+    text: str,
+    eff_mode: str,
+    *,
+    results_dir: Any = None,
+) -> None:
     if source_text_path is None:
         return
-    existing = _validate_existing_source_path(source_text_path, label="source text")
-    if eff_mode == "single" or existing is None:
-        source_text_path.write_text(text, encoding="utf-8")
+    if "\x00" in str(source_text_path):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid source text path containing NUL byte.")
+    target_abs = Path(os.path.abspath(str(source_text_path)))
+    _reject_private_export_path(target_abs, label="source text")
+    _assert_valid_writable_parent(target_abs.parent, label="source text", require_exists=True)
+    _check_optional_write_root_containment(target_abs, results_dir, label="source text")
+    existing_st = _assert_unshared_writable_file_stat(target_abs, label="source text")
+    if eff_mode == "single" or existing_st is None:
+        target_abs.write_text(text, encoding="utf-8")
+
+
+def _is_unshared_contained_sibling(p_tsv: Path, results_real: Path, sibling: Path) -> bool:
+    if sibling == p_tsv or _is_contained_in_results_root(results_real, sibling) is None:
+        return False
+    try:
+        st = export_publication._lstat_or_missing(sibling, label="sibling TSV")
+    except export_publication.ExportPublicationError:
+        return False
+    return st is not None and export_publication._is_valid_real_reg(st) and getattr(st, "st_nlink", 1) == 1
+
+
+def _resolve_real_results_dir_for_glob(dir_path: Path, token: str) -> Optional[Tuple[Path, Path]]:
+    root_pair = _resolve_results_root_for_lookup(dir_path)
+    if root_pair is None or not _is_safe_results_lookup_token(token):
+        return None
+    parent_st = export_publication._lstat_or_missing(root_pair[0], label="sibling TSV dir")
+    if parent_st is None or not export_publication._is_valid_real_dir(parent_st):
+        return None
+    return root_pair
+
+
+def _iter_contained_sibling_tsvs(p_tsv: Path, prefix: str) -> List[Path]:
+    root_pair = _resolve_real_results_dir_for_glob(p_tsv.parent, prefix)
+    if root_pair is None:
+        return []
+    return [
+        sib
+        for sib in sorted(root_pair[0].glob(f"{prefix}*.tsv"), key=lambda item: item.name)
+        if _is_unshared_contained_sibling(p_tsv, root_pair[1], sib)
+    ]
+
+
+def _has_finished_update_js(updates_dir: Path) -> bool:
+    try:
+        dir_st = export_publication._lstat_or_missing(updates_dir, label="updates dir")
+        if dir_st is None or not export_publication._is_valid_real_dir(dir_st):
+            return False
+        updates_real = Path(os.path.realpath(str(updates_dir)))
+        for js_file in sorted(updates_dir.glob("*.js"), key=lambda p: p.name):
+            verified = _contained_existing_results_file(updates_real, js_file)
+            if verified is None:
+                continue
+            raw = _read_stat_bounded_source_bytes(
+                verified, max_bytes=MAX_COMPANION_SOURCE_TXT_BYTES, label="update script"
+            )
+            if b'"stage": "finished"' in raw:
+                return True
+    except (export_publication.ExportPublicationError, StructuredError, OSError) as exc:
+        logger.debug("Could not inspect progressive updates directory '%s': %s", updates_dir.name, exc)
+    return False
+
+
+def _read_contained_render_translation_lines(translation_text_path: Path, results_dir: Any) -> List[str]:
+    root_pair = _resolve_results_root_for_lookup(results_dir)
+    verified = _contained_existing_results_file(root_pair[1], translation_text_path) if root_pair else None
+    if verified is None:
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            f"Refusing translation text outside results directory '{translation_text_path.name}'.",
+        )
+    raw = _read_stat_bounded_source_bytes(
+        verified, max_bytes=MAX_COMPANION_SOURCE_TXT_BYTES, label="translation text"
+    )
+    return raw.decode("utf-8").splitlines()
 
 
 def _write_contained_render_translation_txt(
@@ -12767,10 +12927,15 @@ def _write_translation_txt(text, effective_text_mode, sentence_translations_raw,
         return
     if not sentence_translations_raw:
         return
-    if not overwrite and out_path.exists() and out_path.stat().st_size > 0:
+    target_abs = Path(os.path.abspath(str(out_path)))
+    _reject_private_export_path(target_abs, label="translation text")
+    _assert_valid_writable_parent(target_abs.parent, label="translation text", require_exists=False)
+    existing_st = _assert_unshared_writable_file_stat(target_abs, label="translation text")
+    if not overwrite and existing_st is not None and existing_st.st_size > 0:
         return
 
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+    target_abs.parent.mkdir(parents=True, exist_ok=True)
+    _assert_valid_writable_parent(target_abs.parent, label="translation text", require_exists=True)
 
     if effective_text_mode == 'single':
         if 'FULL_TEXT' in sentence_translations_raw:
@@ -12783,7 +12948,7 @@ def _write_translation_txt(text, effective_text_mode, sentence_translations_raw,
         translation_lines = [sentence_translations_raw.get(i, "").strip() for i in range(num_lines)]
         translation_text_out = "\n".join(translation_lines)
 
-    out_path.write_text(translation_text_out, encoding='utf-8')
+    target_abs.write_text(translation_text_out, encoding='utf-8')
 
 def resolve_translations(text, text_mode, data_rows, col_index, col_sentence_dest,
                          sentence_translations_raw, tsv_path, comments, headers,
@@ -16144,6 +16309,7 @@ def tag_server_compound_tokens(source_tokens: List[Dict[str, Any]]) -> None:
 
 
 def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths, zoom_level="100", theme="dark", tsv_path=None, split_gap_limit=None, wordfill_cfg=None, seq_num=None, trace_id=None, spawn_children=True, return_children=False, mismatch_info=None, api_token="", server_enabled=False, read_only=False, preloaded_bundle=None, read_only_preview=False, preview_project_id=None, fingerprint=""):
+    read_only = bool(read_only or read_only_preview)
     is_mismatch = bool(mismatch_info and mismatch_info.get("is_mismatch"))
     split_gap_limit = _resolve_split_gap_limit(config, explicit=split_gap_limit)
     target_lang = config.get(SEC_SETTINGS, 'default_target_language', fallback='ru') if config else 'ru'
@@ -16173,6 +16339,8 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
     )
     is_sqlite = (getattr(storage_adapter, 'backend_name', '') == 'sqlite')
     _validate_tsv_render_identity(is_sqlite, read_only_preview, zid, language, target_lang)
+    if tsv_path and not is_sqlite and not read_only:
+        _reject_private_export_path(Path(tsv_path), label="working TSV")
 
     if tsv_path and not is_sqlite:
         try:
@@ -16194,9 +16362,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                             for s in range(0, 121, 60)
                         }
                         for prefix in older_prefixes:
-                            for sibling in p_tsv.parent.glob(f"{prefix}*.tsv"):
-                                if sibling == p_tsv:
-                                    continue
+                            for sibling in _iter_contained_sibling_tsvs(p_tsv, prefix):
                                 sib_match = re.match(r'^(\d{14})', sibling.name)
                                 if not sib_match:
                                     continue
@@ -16221,9 +16387,7 @@ def _run_render_flow_impl(text, language, zid, text_mode, config, resolved_paths
                                 for s in range(0, 121, 60)
                             }
                             for prefix in sorted(minute_prefixes):
-                                for sibling in p_tsv.parent.glob(f"{prefix}*.tsv"):
-                                    if sibling == p_tsv:
-                                        continue
+                                for sibling in _iter_contained_sibling_tsvs(p_tsv, prefix):
                                     sib_match = re.match(r'^(\d{14})', sibling.name)
                                     if not sib_match:
                                         continue
@@ -16793,7 +16957,7 @@ html, body {{
             str(extract_zid(tsv_path) if tsv_path else zid)
             if is_sqlite
             else _resolve_tsv_render_working_path(
-                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview
+                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview, read_only=read_only
             )
         )
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file']) if (resolved_paths and 'anki_mapping_file' in resolved_paths) else {}
@@ -16805,7 +16969,7 @@ html, body {{
             str(preloaded_bundle.get("session_zid") or zid)
             if is_sqlite
             else _resolve_tsv_render_working_path(
-                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview
+                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview, read_only=read_only
             )
         )
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file']) if (resolved_paths and 'anki_mapping_file' in resolved_paths and Path(resolved_paths['anki_mapping_file']).exists()) else {}
@@ -16824,7 +16988,7 @@ html, body {{
             str(extract_zid(tsv_path) if tsv_path else zid)
             if is_sqlite
             else _resolve_tsv_render_working_path(
-                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview
+                results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview, read_only=read_only
             )
         )
         mapping = load_anki_mapping(resolved_paths['anki_mapping_file'])
@@ -17075,15 +17239,8 @@ html, body {{
 
     is_progressive = display_mode_val == 'progressive'
     updates_dir = None if is_sqlite else working_tsv_path.parent / f"{working_tsv_path.stem}.updates"
-    if updates_dir is not None and _file_updates_enabled(config) and is_progressive and updates_dir.exists():
-        try:
-            for js_file in updates_dir.glob("*.js"):
-                with open(js_file, 'r', encoding='utf-8') as f:
-                    if '"stage": "finished"' in f.read():
-                        is_progressive = False
-                        break
-        except OSError as exc:
-            logger.debug(f"Could not inspect progressive updates directory '{updates_dir}': {exc}")
+    if updates_dir is not None and _file_updates_enabled(config) and is_progressive and _has_finished_update_js(updates_dir):
+        is_progressive = False
     auto_inject_updates = config.getboolean(SEC_RENDERING, 'auto_inject_updates', fallback=True)
     hover_cfg = HoverHighlightConfig.from_config(config)
     hover_highlight_enabled = hover_cfg.enabled
@@ -17101,7 +17258,9 @@ html, body {{
 
     source_text_path = None if is_sqlite else working_tsv_path.with_suffix('.txt')
     if not read_only and not is_sqlite and not is_mismatch:
-        _write_validated_render_source_txt(source_text_path, text, eff_mode)
+        _write_validated_render_source_txt(
+            source_text_path, text, eff_mode, results_dir=(None if tsv_path else results_dir)
+        )
 
     dest_cols = []
     if col_sentence_dest_orig != -1 and col_sentence_dest_orig not in dest_cols:
@@ -17365,7 +17524,7 @@ html, body {{
     elif not is_sqlite and 'translated_paragraph' in locals() and translated_paragraph and str(translated_paragraph).strip() and not translation_fast_failed:
         sentence_provenance = split_text_provenance or getattr(translated_paragraph, 'provenance', f"live:{main_text_provider}")
         if not is_sqlite and translation_text_path is not None:
-            translation_lines = translation_text_path.read_text(encoding='utf-8').splitlines()
+            translation_lines = _read_contained_render_translation_lines(translation_text_path, results_dir)
             if eff_mode == 'single':
                 sentence_translations[0] = " ".join(translation_lines)
             else:
@@ -17385,7 +17544,7 @@ html, body {{
     elif not is_sqlite and translation_text_path is not None:
         stored_sent_prov = next((s.get("text_provenance") for s in db_sents if s.get("text_provenance")), None) if (is_sqlite and db_sents) else None
         sentence_provenance = stored_sent_prov if stored_sent_prov else ("cached:file" if not is_sqlite else None)
-        translation_lines = translation_text_path.read_text(encoding='utf-8').splitlines()
+        translation_lines = _read_contained_render_translation_lines(translation_text_path, results_dir)
         if eff_mode == 'single':
             sentence_translations[0] = " ".join(translation_lines)
         else:
@@ -22327,13 +22486,9 @@ def execute_export(
 
                     extra_payloads: Dict[str, bytes] = {}
                     if companion_src is not None:
-                        try:
-                            extra_payloads["companion_txt"] = companion_src.read_bytes()
-                        except OSError as c_err:
-                            raise StructuredError(
-                                ErrorCode.INVALID_STATE,
-                                f"Failed to read companion source text '{companion_src.name}': {c_err}",
-                            ) from c_err
+                        extra_payloads["companion_txt"] = _read_bounded_companion_bytes(
+                            companion_src, allowed_dir=tsv_path.parent
+                        )
 
                     study_bytes = tsv_contracts.serialize_study_tsv(
                         headers,

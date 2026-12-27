@@ -13510,3 +13510,127 @@ def test_step723_phase8g_sec8f3_paired_zero_inode_non_regular_and_hardlink_guard
         label="pair replace",
     )
     assert ep._has_positive_reg_stat(ok_st) and getattr(ok_st, "st_nlink", 1) == 1
+
+
+def test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_tsv_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Step 7.23 Phase 8I (SEC-8H-2/CODE-8H-I1): execute_export companion & _classify_tsv_source_file bounded reads."""
+    import configparser
+    import os
+    import stat
+    from types import SimpleNamespace
+    import kardenwort_desk as desk
+    import kardenwort_export_publication as ep
+
+    ws_root = tmp_path / "ws_8i_exp"
+    res_dir = ws_root / "results"
+    fav_dir = ws_root / "favorites"
+    res_dir.mkdir(parents=True)
+    fav_dir.mkdir(parents=True)
+
+    tsv_path = res_dir / "20261227000030-cat.en.tsv"
+    tsv_path.write_text(
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tWordSource\tWordDestination\tDeskSelected\n"
+        "0\t1\tCat.\tCat\tKot\t1\n",
+        encoding="utf-8",
+    )
+    comp_txt = res_dir / "20261227000030-cat.en.txt"
+    comp_txt.write_text("X" * 128, encoding="utf-8")
+
+    cfg = configparser.ConfigParser()
+    cfg["storage"] = {"backend": "tsv"}
+    cfg["settings"] = {
+        "default_target_language": "ru",
+        "save_to_favorites_on_export": "true",
+        "send_to_anki_after_export": "false",
+        "copy_source_txt_to_favorites_on_export": "true",
+    }
+    rp = {
+        "results_dir": str(res_dir),
+        "generated_results_dir": str(res_dir),
+        "favorites_dir": str(fav_dir),
+        "kardenwort_workspace": str(ws_root),
+        "anki_mapping_file": str(ROOT_DIR / "anki-mapping.ini"),
+        "storage_backend": "tsv",
+    }
+
+    # 1. execute_export refuses oversized companion_src under lock without publishing to Favorites
+    monkeypatch.setattr(desk, "MAX_COMPANION_SOURCE_TXT_BYTES", 32)
+    with pytest.raises(desk.StructuredError) as cap_err:
+        desk.execute_export(
+            tsv_path,
+            [0],
+            cfg,
+            rp,
+            res_dir,
+            "20261227000030",
+            "en",
+            False,
+            None,
+            None,
+            None,
+            save_to_favorites_override=True,
+            send_to_anki_override=False,
+        )
+    assert cap_err.value.error_code == desk.ErrorCode.INVALID_STATE
+    assert list(fav_dir.glob("*.tsv")) == [] and list(fav_dir.glob("*.txt")) == []
+
+    # Valid bounded companion succeeds and publishes paired study TSV + companion TXT
+    comp_txt.write_text("Cat.", encoding="utf-8")
+    ok_res = desk.execute_export(
+        tsv_path,
+        [0],
+        cfg,
+        rp,
+        res_dir,
+        "20261227000030",
+        "en",
+        False,
+        None,
+        None,
+        None,
+        save_to_favorites_override=True,
+        send_to_anki_override=False,
+    )
+    assert ok_res["delivery_state"] == "favorites_saved"
+    assert Path(ok_res["companion_txt"]).read_text(encoding="utf-8") == "Cat."
+
+    # 2. _classify_tsv_source_file & TsvStorageAdapter reject symlinks and oversized TSVs
+    orig_lstat = ep._lstat_or_missing
+    symlink_override = SimpleNamespace(
+        st_mode=stat.S_IFLNK | 0o777, st_nlink=1, st_dev=1, st_ino=88, st_size=16, st_mtime_ns=1
+    )
+    target_key = os.path.normcase(os.path.abspath(str(tsv_path)))
+    sym_state = {"active": True}
+
+    def _sym_ep_lstat(path_arg: Path, *, label: str):
+        if sym_state["active"] and os.path.normcase(os.path.abspath(str(path_arg))) == target_key:
+            return symlink_override
+        return orig_lstat(path_arg, label=label)
+
+    monkeypatch.setattr(ep, "_lstat_or_missing", _sym_ep_lstat)
+    with pytest.raises(desk.StructuredError) as cls_sym:
+        desk._classify_tsv_source_file(tsv_path)
+    assert cls_sym.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    tsv_adapter = desk.TsvStorageAdapter(resolved_paths=rp)
+    with pytest.raises(desk.StructuredError) as load_sym:
+        tsv_adapter.load_tsv_rows(tsv_path)
+    assert load_sym.value.error_code == desk.ErrorCode.INVALID_STATE
+    sym_state["active"] = False
+
+    # Oversized working TSV rejected by _classify_tsv_source_file; missing raises DESK_FAILED; small valid passes
+    monkeypatch.setattr(ep, "MAX_EXISTING_DEST_READ_BYTES", 64)
+    with pytest.raises(desk.StructuredError) as cls_cap:
+        desk._classify_tsv_source_file(tsv_path)
+    assert cls_cap.value.error_code == desk.ErrorCode.INVALID_STATE
+
+    with pytest.raises(desk.StructuredError) as cls_miss:
+        desk._classify_tsv_source_file(res_dir / "missing.tsv")
+    assert cls_miss.value.error_code == desk.ErrorCode.DESK_FAILED
+
+    small_tsv = res_dir / "20261227000031-small.en.tsv"
+    small_tsv.write_text("WordSource\tWordDestination\nCat\tKot\n", encoding="utf-8")
+    classified = desk._classify_tsv_source_file(small_tsv)
+    assert classified["kind"] == "plain_working" and len(classified["data_rows"]) == 1

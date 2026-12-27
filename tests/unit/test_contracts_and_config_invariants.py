@@ -5110,3 +5110,92 @@ def test_step723_phase8g_redaction_unclosed_redos_truncated_kv_dos_stems_and_sec
         assert bc.is_windows_reserved_device_name(bad_dos) is True, bad_dos
     for safe_name in ("", " . ", "console.tsv", "20261227000001-con.en.tsv", "my_nul.txt"):
         assert bc.is_windows_reserved_device_name(safe_name) is False, safe_name
+
+
+def test_step723_phase8i_redaction_userinfo_auth_schemes_contract_keys_escaped_json_and_nt_paths_pure_contracts():
+    """Step 7.23 Phase 8I (SEC-8H-4/CODE-8H-I2, SEC-8H-I3): Linear redaction for userinfo, auth, keys, JSON, NT/root."""
+    import json
+    import time
+    import kardenwort_bundle_contracts as bc
+
+    # 1. URL userinfo & contract query params redacted while preserving normal URLs & query emails
+    for sample, expected in (
+        ("http://alice:MySuperSecretPass@proxy.local:8080/api", "http://[REDACTED]@proxy.local:8080/api"),
+        (
+            "https://user:p@ss@proxy.local/v2?auth_key=dl-1&access_token=t2&access_key=a3&private_key=p4&lang=en",
+            "https://[REDACTED]@proxy.local/v2?auth_key=[REDACTED]&access_token=[REDACTED]"
+            "&access_key=[REDACTED]&private_key=[REDACTED]&lang=en",
+        ),
+        ("https://example.com/path?email=user@domain.com", "https://example.com/path?email=user@domain.com"),
+        ("https://example.com?email=user@domain.com", "https://example.com?email=user@domain.com"),
+        ("http://127.0.0.1:18335/api/v1/health", "http://127.0.0.1:18335/api/v1/health"),
+    ):
+        assert bc.redact_sensitive_text(sample) == expected, sample
+        assert bc.redact_url_tokens(sample) == expected, sample
+
+    # 2. Authorization schemes (Bearer, Basic, DeepL-Auth-Key, Token, raw, JSON/escaped) & prose preservation
+    for sample, expected in (
+        ("Authorization: DeepL-Auth-Key dl-secret-99999:fx", "Authorization: DeepL-Auth-Key [REDACTED]"),
+        ("Authorization: Basic dXNlcjpwYXNzMTIz", "Authorization: Basic [REDACTED]"),
+        ("Authorization: Bearer eyJ.abc.def", "Authorization: Bearer [REDACTED]"),
+        ("Authorization: Token tok-123", "Authorization: Token [REDACTED]"),
+        ("Authorization: raw_cred_only", "Authorization: [REDACTED]"),
+        ('{"Authorization": "Basic dXNlcjpwYXNzMTIz", "ok": 1}', '{"Authorization": [REDACTED], "ok": 1}'),
+        (r'{\"Authorization\": \"DeepL-Auth-Key dl-99\", \"ok\": 1}', r'{\"Authorization\": [REDACTED], \"ok\": 1}'),
+        ("DeepL-Auth-Key dl-standalone:fx", "DeepL-Auth-Key [REDACTED]"),
+        ("Basic check failed and Token order 0 invalid", "Basic check failed and Token order 0 invalid"),
+    ):
+        assert bc.redact_sensitive_text(sample) == expected, sample
+
+    # 3. Contract-named keys & escape-aware JSON/double-encoded/truncated quoted secrets
+    dbl_quote_json = json.dumps(json.dumps({"password": 'part1"part2', "safe": "ok"}))
+    dbl_bs_json = json.dumps(json.dumps({"password": "ends_bs\\", "safe": "ok"}))
+    for sample, expected in (
+        (
+            "auth_key=k1 access_key=k2 private_key=k3 access_token=k4",
+            "auth_key=[REDACTED] access_key=[REDACTED] private_key=[REDACTED] access_token=[REDACTED]",
+        ),
+        (
+            "auth-key: k1, access-key: k2, private-key: k3, access-token: k4",
+            "auth-key: [REDACTED], access-key: [REDACTED], private-key: [REDACTED], access-token: [REDACTED]",
+        ),
+        (
+            r'{\"api_key\": \"sk-escaped-json-secret\", \"safe\": \"ok\"}',
+            r'{\"api_key\": [REDACTED], \"safe\": \"ok\"}',
+        ),
+        (r'{"password": "part1\"part2_secret", "safe": "ok"}', r'{"password": [REDACTED], "safe": "ok"}'),
+        (r'{"password": "ends_bs\\", "safe": "ok"}', r'{"password": [REDACTED], "safe": "ok"}'),
+        (dbl_quote_json, r'"{\"password\": [REDACTED], \"safe\": \"ok\"}"'),
+        (dbl_bs_json, r'"{\"password\": [REDACTED], \"safe\": \"ok\"}"'),
+        (r'{\"auth_key\": \"truncated_escaped_secret', r'{\"auth_key\": [REDACTED]'),
+        (r'{"private_key": "part1\"truncated_secret', r'{"private_key": [REDACTED]'),
+    ):
+        assert bc.redact_sensitive_text(sample) == expected, sample
+
+    # 4. SEC-8H-I3: POSIX /root/ & Windows NT \??\ prefix redaction
+    for sample, expected in (
+        ("Err /root/secret.ini failed", "Err [PATH] failed"),
+        ('Err "/root/my dir/secret.ini" failed', 'Err "[PATH]" failed'),
+        (r"Err \??\C:\Users\alice\secret.tsv failed", "Err [PATH] failed"),
+        (r'Err "\??\C:\Users\John Doe\secret.tsv" failed', 'Err "[PATH]" failed'),
+        (r"Err \??\UNC\filesrv\priv\secret.tsv failed", "Err [PATH] failed"),
+        (r"Err \??\Volume{123}\secret.tsv failed", "Err [PATH] failed"),
+    ):
+        assert bc.redact_sensitive_text(sample) == expected, sample
+
+    # 5. Strictly linear O(N) ReDoS safety up to 20k chars across all new regexes (< 250ms each)
+    for label, sample in (
+        ("userinfo-no-at-20k", "http://" + "a" * 20000),
+        ("userinfo-many-http-20k", "http://a" * 3000),
+        ("userinfo-many-at-20k", "http://" + "a@" * 10000),
+        ("auth-unclosed-bs-20k", 'Authorization: "' + "\\" * 20000),
+        ("auth-unclosed-esc-20k", r'\"Authorization\": \"' + "\\" * 19999),
+        ("kv-unclosed-dq-esc-20k", '{"api_key": "' + r'a\"' * 7000),
+        ("kv-unclosed-esc-dq-20k", r'{\"api_key\": \"' + r'a\\\"' * 5000),
+        ("nt-spaces-20k", r"\??\C:\dir\\" + "a " * 3000 + "noext"),
+        ("root-spaces-20k", "/root/" + "a " * 3000 + "noext"),
+    ):
+        t0 = time.perf_counter()
+        _ = bc.redact_sensitive_text(sample)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert elapsed_ms < 250.0, (label, elapsed_ms)

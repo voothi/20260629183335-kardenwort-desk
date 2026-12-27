@@ -6479,6 +6479,17 @@ def _has_reserved_dos_segment(raw: str) -> bool:
     return False
 
 
+def _has_trailing_sep(raw: str) -> bool:
+    return bool(raw) and raw[-1] in ("\\", "/")
+
+
+def _has_unsafe_render_tsv_leaf(raw_tsv: str) -> bool:
+    if _has_trailing_sep(raw_tsv):
+        return True
+    leaf = re.split(r"[/\\]", raw_tsv)[-1]
+    return not bundle_contracts.is_safe_path_component(leaf, max_len=255) or not leaf.lower().endswith(".tsv")
+
+
 def _is_unsafe_render_tsv_syntax(raw_tsv: str) -> bool:
     return (
         _has_ascii_control_char(raw_tsv)
@@ -6486,16 +6497,44 @@ def _is_unsafe_render_tsv_syntax(raw_tsv: str) -> bool:
         or _has_unsafe_colon(raw_tsv)
         or _is_windows_drive_relative(raw_tsv)
         or _has_reserved_dos_segment(raw_tsv)
+        or _has_unsafe_render_tsv_leaf(raw_tsv)
     )
+
+
+def _validate_render_tsv_rel_parts(rel_parts: Tuple[str, ...]) -> None:
+    if not rel_parts:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
+    export_dir_lower = tsv_contracts.EXPORT_SUBDIR_NAME.lower()
+    for seg in rel_parts:
+        if seg.lower() == export_dir_lower:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Refusing 'tsv' inside private export storage.")
+        if not bundle_contracts.is_safe_path_component(seg, max_len=255):
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'tsv' path.")
+    if not rel_parts[-1].lower().endswith(".tsv"):
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must reference a '.tsv' file.")
+
+
+def _raw_render_tsv_rel_parts(raw_tsv: str, results_abs: Path) -> Tuple[str, ...]:
+    if not os.path.isabs(raw_tsv):
+        return tuple(re.split(r"[/\\]", raw_tsv))
+    norm_raw = raw_tsv.replace("/", os.sep).replace("\\", os.sep)
+    norm_raw_case = os.path.normcase(norm_raw)
+    for root_str in (str(results_abs), os.path.realpath(str(results_abs))):
+        prefix = os.path.normcase(root_str.rstrip("\\/")) + os.sep
+        if norm_raw_case.startswith(prefix):
+            return tuple(norm_raw[len(prefix):].split(os.sep))
+    raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
 
 
 def _check_render_tsv_lexical_candidate(raw_tsv: str, results_abs: Path) -> Path:
     if _is_unsafe_render_tsv_syntax(raw_tsv):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Invalid 'tsv' path.")
+    _validate_render_tsv_rel_parts(_raw_render_tsv_rel_parts(raw_tsv, results_abs))
     joined = raw_tsv if os.path.isabs(raw_tsv) else str(results_abs / raw_tsv)
     cand_abs = Path(os.path.normpath(os.path.abspath(joined)))
     if cand_abs == results_abs or not cand_abs.is_relative_to(results_abs):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
+    _validate_render_tsv_rel_parts(cand_abs.relative_to(results_abs).parts)
     return cand_abs
 
 
@@ -6522,8 +6561,12 @@ def _verify_render_tsv_realpath(cand_abs: Path, results_abs: Path) -> str:
     cand_real, st = _resolve_render_tsv_candidate(cand_abs, results_abs)
     if cand_real == results_real or not cand_real.is_relative_to(results_real):
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'tsv' must stay inside results directory.")
-    if st is not None and not export_publication._is_valid_real_reg(st):
-        raise StructuredError(ErrorCode.INVALID_STATE, "Refusing 'tsv' through symlink or non-regular file.")
+    _validate_render_tsv_rel_parts(cand_real.relative_to(results_real).parts)
+    if st is not None and (not export_publication._is_valid_real_reg(st) or getattr(st, "st_nlink", 1) != 1):
+        raise StructuredError(
+            ErrorCode.INVALID_STATE,
+            "Refusing 'tsv' through symlink, hardlink, or non-regular file.",
+        )
     return str(cand_real)
 
 
