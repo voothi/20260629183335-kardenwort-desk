@@ -73,6 +73,7 @@ BASE_AHK_FUNCTIONS: tuple[str, ...] = (
     "RestartServerProcess",
     "PollRestartPortRelease",
     "LoadServerConfig",
+    "IsServerConfigError",
     "ShutdownServerHttp",
     "SetLanguage",
     "JSON_Stringify",
@@ -1336,13 +1337,13 @@ CheckAutoRecovery() {
     assert ahk_world.config_file.read_bytes() == before_ini
 
 
-@pytest.mark.parametrize("failure", ["auth", "malformed", "config_error", "transient_then_auth"])
+@pytest.mark.parametrize("failure", ["auth", "malformed", "config_error", "transient_then_auth", "disabled"])
 def test_ahk_non_transient_startup_failures_do_not_auto_poll_or_recover(
     ahk_world: AhkWorld,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    """Non-transient failures (403, malformed, Config error, mid-recovery 403) halt polling until explicit retry."""
+    """Non-transient failures (403, malformed, Config error, mid-recovery 403, disabled) halt polling until retry."""
     store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
     store.set("default_language", "de")
     case_dir = ahk_world.tmp_path / f"non_transient_{failure}"
@@ -1365,12 +1366,16 @@ def test_ahk_non_transient_startup_failures_do_not_auto_poll_or_recover(
             return 403, b"{}"
         if mode == "malformed":
             return 200, b'{"invalid":true}'
-        if mode in ("quiet", "config_error"):
+        if mode in ("quiet", "config_error", "disabled"):
             quiet_hits.append(mode)
             return None
         return None
 
-    setup_code = "LoadServerConfig()\n" if failure == "config_error" else ""
+    setup_code = (
+        "LoadServerConfig()\n"
+        if failure == "config_error"
+        else ("G_ServerEnabled := false\n" if failure == "disabled" else "")
+    )
     fix_secrets_code = (
         f'FileAppend("[server]`napi_key = {ahk_world.token}`n", "{secrets_target}", "UTF-8-RAW")\n'
         if failure == "config_error"
@@ -1379,7 +1384,11 @@ def test_ahk_non_transient_startup_failures_do_not_auto_poll_or_recover(
     check_status_code = (
         'if G_ServerStatus != "Config error"\n    Fail("Config error status lost: " G_ServerStatus)\n'
         if failure == "config_error"
-        else ""
+        else (
+            'if !InStr(G_ServerStatus, "disabled")\n    Fail("Disabled status lost: " G_ServerStatus)\n'
+            if failure == "disabled"
+            else ""
+        )
     )
     if failure == "transient_then_auth":
         stage_body = """
@@ -1702,4 +1711,203 @@ CheckSetLanguagePromote() {
         _run_ahk(ahk_world.env.exe, script)
 
     assert store.get("default_language") == "fr"
+    assert ahk_world.config_file.read_bytes() == before_ini
+
+
+@pytest.mark.parametrize("mode", ["config_error", "disabled"])
+def test_ahk_set_language_fails_closed_under_config_error_and_disabled_server(
+    ahk_world: AhkWorld,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+) -> None:
+    """SetLanguage fails closed under Config error and disabled server with zero HTTP calls or PromoteReady."""
+    store = preference_store(ahk_world.server.config, ahk_world.server.resolved_paths)
+    store.set("default_language", "de")
+    before_ini = ahk_world.config_file.read_bytes()
+    case_dir = ahk_world.tmp_path / f"set_lang_fail_closed_{mode}"
+    stage_file = case_dir / "native" / "stage.txt"
+    stage_file.parent.mkdir(parents=True, exist_ok=True)
+    stage_file.write_text("blocked", encoding="utf-8")
+    blocked_requests: list[str] = []
+
+    secrets_target = ahk_world.tmp_path / f"set_lang_secrets_{mode}.ini"
+    if mode == "config_error":
+        monkeypatch.setenv("KARDENWORT_SECRETS_FILE", str(secrets_target))
+        monkeypatch.delenv("KARDENWORT_HOME", raising=False)
+
+    def current_stage() -> str:
+        return stage_file.read_text(encoding="utf-8").strip() if stage_file.exists() else "retry"
+
+    def config_reply() -> tuple[int, bytes] | None:
+        if current_stage() == "blocked":
+            blocked_requests.append("GET /api/v1/config")
+        return None
+
+    def forward_post(path: str, headers: Any, raw: bytes) -> tuple[int, bytes] | None:
+        if current_stage() == "blocked":
+            blocked_requests.append(f"POST {path}")
+        req = Request(
+            ahk_world.url + path,
+            data=raw,
+            headers={
+                "X-API-Token": headers.get("X-API-Token", ""),
+                "Content-Type": headers.get("Content-Type", "application/json; charset=utf-8"),
+            },
+            method="POST",
+        )
+        try:
+            resp = urlopen(req, timeout=5)
+        except Exception as exc:
+            if not hasattr(exc, "code"):
+                raise
+            resp = exc
+        with resp:
+            return resp.status, resp.read()
+
+    stubs = """
+SetStage(val) {
+    tmp := A_ScriptDir "\\stage.tmp"
+    try FileDelete(tmp)
+    FileAppend(val, tmp, "UTF-8-RAW")
+    FileMove(tmp, A_ScriptDir "\\stage.txt", 1)
+}
+SmartCopy(*) {
+    global G_SmartCopyCalls
+    G_SmartCopyCalls += 1
+    A_Clipboard := "Haus"
+    return true
+}
+LaunchKardenwortWindow(text, mode) {
+    global G_NativeLaunches, G_CurrentLang
+    G_NativeLaunches.Push(text "|" mode "|" G_CurrentLang)
+    return true
+}
+LaunchBrowserTab(*) {
+    global G_BrowserCalls
+    G_BrowserCalls += 1
+    return true
+}
+TrayTip(text := "", *) {
+    global G_TrayTips
+    G_TrayTips.Push(text)
+}
+"""
+    if mode == "config_error":
+        body = f"""
+SetTimer(Watchdog, -5000)
+G_PressCount := 0
+G_CapturedText := ""
+G_TapSingleMode := "single"
+G_TapDoubleMode := "multi"
+G_MultiTapTimeout := 40
+G_LaunchInBrowser := 0
+G_SmartCopyCalls := 0
+G_BrowserCalls := 0
+G_NativeLaunches := []
+G_TrayTips := []
+G_BufferedArgs := [["queued-under-config-error"]]
+InitializeTrayMenu()
+LoadServerConfig()
+if (G_ServerStatus != "Config error")
+    Fail("LoadServerConfig did not enter Config error: " G_ServerStatus)
+StartServerProcess()
+if (!IsObject(G_Startup) || G_Startup.phase != "failed" || G_ServerStatus != "Config error")
+    Fail("StartServerProcess did not stay failed/Config error")
+if (SetLanguage("en"))
+    Fail("SetLanguage(en) succeeded under Config error")
+if (G_ServerStatus != "Config error")
+    Fail("SetLanguage(en) clobbered Config error status to: " G_ServerStatus)
+if (!IsSet(G_ServerConfigError) || !G_ServerConfigError)
+    Fail("G_ServerConfigError was not preserved as true under Config error")
+if (G_CurrentLang != "" || G_Startup.phase != "failed" || G_HandledArgs.Length != 0)
+    Fail("SetLanguage(en) mutated state under Config error")
+if (SetLanguage("en", false))
+    Fail("SetLanguage(en, false) succeeded under Config error")
+if (G_ServerStatus != "Config error" || G_CurrentLang != "" || G_Startup.phase != "failed")
+    Fail("SetLanguage(en, false) mutated state under Config error")
+if (EnsureCommittedLanguageReady())
+    Fail("EnsureCommittedLanguageReady bypassed Config error after SetLanguage")
+if (TriggerSmartAction() || G_SmartCopyCalls != 0 || G_CurrentLang != "" || G_Startup.phase != "failed")
+    Fail("TriggerSmartAction bypassed Config error after SetLanguage")
+if (G_ServerStatus != "Config error" || G_HandledArgs.Length != 0)
+    Fail("Post-TriggerSmartAction state mutated under Config error")
+
+FileAppend("[server]`napi_key = {ahk_world.token}`n", "{secrets_target}", "UTF-8-RAW")
+SetStage("retry")
+RetryStartupPreferences()
+SetTimer(CheckRecovered, 20)
+CheckRecovered() {{
+    global G_Startup, G_ServerStatus, G_ServerConfigError, G_Initialized, G_HandledArgs
+    if (IsObject(G_Startup) && G_Startup.phase == "ready" && G_Initialized && G_HandledArgs.Length == 1) {{
+        if (G_ServerStatus != "Running")
+            Fail("Retry did not project Running: " G_ServerStatus)
+        if (IsSet(G_ServerConfigError) && G_ServerConfigError)
+            Fail("Retry did not clear G_ServerConfigError")
+        AssertCommitted("de")
+        ExitApp(0)
+    }}
+}}
+"""
+    else:
+        body = """
+SetTimer(Watchdog, -5000)
+G_PressCount := 0
+G_CapturedText := ""
+G_TapSingleMode := "single"
+G_TapDoubleMode := "multi"
+G_MultiTapTimeout := 40
+G_LaunchInBrowser := 0
+G_SmartCopyCalls := 0
+G_BrowserCalls := 0
+G_NativeLaunches := []
+G_TrayTips := []
+G_BufferedArgs := [["queued-under-disabled"]]
+G_ServerEnabled := false
+InitializeTrayMenu()
+StartServerProcess()
+if (!IsObject(G_Startup) || G_Startup.phase != "failed")
+    Fail("StartServerProcess did not mark disabled startup failed")
+initialStatus := G_ServerStatus
+if (IsObject(G_Startup.recoveryTimer))
+    Fail("Disabled startup armed recoveryTimer")
+if (SetLanguage("fr"))
+    Fail("SetLanguage(fr) succeeded under disabled server")
+if (G_Startup.phase != "failed" || G_ServerStatus != initialStatus || G_ServerStatus == "Running")
+    Fail("SetLanguage(fr) mutated phase/status under disabled server: " G_Startup.phase "|" G_ServerStatus)
+if (G_CurrentLang != "" || G_HandledArgs.Length != 0)
+    Fail("SetLanguage(fr) mutated language or drained work under disabled server")
+if (SetLanguage("fr", false))
+    Fail("SetLanguage(fr, false) succeeded under disabled server")
+if (G_Startup.phase != "failed" || G_ServerStatus != initialStatus || G_CurrentLang != "")
+    Fail("SetLanguage(fr, false) mutated state under disabled server")
+if (EnsureCommittedLanguageReady() || TriggerSmartAction() || G_SmartCopyCalls != 0)
+    Fail("Hotkey/EnsureCommittedLanguageReady did not fail closed under disabled server")
+SetTimer(FinishDisabled, -150)
+FinishDisabled() {
+    global G_Startup, G_CurrentLang, G_ServerStatus, G_Initialized, G_HandledArgs, initialStatus
+    if (G_Startup.phase != "failed" || G_CurrentLang != "" || G_ServerStatus != initialStatus)
+        Fail("Disabled server mutated asynchronously: " G_Startup.phase "|" G_ServerStatus)
+    if (G_Initialized || G_HandledArgs.Length != 0)
+        Fail("Disabled server drained buffered work asynchronously")
+    ExitApp(0)
+}
+"""
+
+    with _startup_gate(ahk_world.url, lambda: True, config_reply=config_reply, post_reply=forward_post) as gate:
+        script, marker = _build_native_harness(
+            ahk_world.env,
+            case_dir,
+            gate.server_port,
+            body,
+            deadline=250,
+            recovery_poll_ms=60,
+            token="" if mode == "config_error" else AHK_TOKEN,
+            extra_functions=("TriggerSmartAction", "HandleSmartAction"),
+            extra_code=stubs,
+        )
+        _run_ahk(ahk_world.env.exe, script)
+
+    assert blocked_requests == []
+    assert not marker.exists()
+    assert store.get("default_language") == "de"
     assert ahk_world.config_file.read_bytes() == before_ini
