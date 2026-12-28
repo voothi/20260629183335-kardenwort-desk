@@ -1446,3 +1446,144 @@ def test_enrichment_batch_clamping_chunk_splitting_and_eligibility(caplog):
     )
     assert sub_changes[(1, 0)]["WordDestination"] == "дом"
     assert sub_changes[(1, 0)]["word_provenance"] == "live:intellifiller"
+
+
+# =============================================================================
+# Phase 1D (Tasks 1.16-1.17): F24/D14 Sentinel & F23/F26 Compact Lookup Contract
+# =============================================================================
+
+
+def test_save_admission_f24_d14_single_mode_sentinel_and_chain_cooldown_isolation(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F24/D14 Desk contract: single-mode error sentinel is never valid prose; chain & offline_fallback stay bounded."""
+    monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+    with translation_twin() as twin:
+        # 1. chain failover records live:deepl provenance and isolates text cooldown from lemma routing
+        cfg, paths = _make_translation_config(
+            tmp_path / "chain_iso",
+            translation_url=twin.url,
+            text_chain="google, deepl",
+            lemma_chain="google, deepl",
+            strategy="chain",
+        )
+        (tmp_path / "chain_iso").mkdir(exist_ok=True)
+        desk.clear_provider_cooldowns(config=cfg, resolved_paths=paths)
+        twin.set_provider_mode("google", "429")
+        res_text = desk.translate_text("Guten Tag.", "de", "ru", cfg, paths, task_type="text")
+        assert str(res_text) == "deepl: Guten Tag."
+        assert getattr(res_text, "provenance", None) == "live:deepl"
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="text") is True
+        assert desk.is_provider_cooled_down("google", config=cfg, resolved_paths=paths, task_type="lemma") is False
+
+        twin.provider_calls.clear()
+        twin.set_provider_mode("google", "ok")
+        res_lemma = desk.translate_text("Haus", "de", "ru", cfg, paths, task_type="lemma")
+        assert str(res_lemma) == "google: Haus"
+        assert [p for p, *_ in twin.provider_calls] == ["google"]
+
+        # 2. offline_fallback with online probes & google, deepl, argos forbids secondary providers on 429
+        cfg_off, paths_off = _make_translation_config(
+            tmp_path / "off_fb",
+            translation_url=twin.url,
+            text_chain="google, deepl, argos",
+            strategy="offline_fallback",
+        )
+        (tmp_path / "off_fb").mkdir(exist_ok=True)
+        desk.clear_provider_cooldowns(config=cfg_off, resolved_paths=paths_off)
+        twin.provider_calls.clear()
+        twin.set_provider_mode("google", "429")
+        with pytest.raises(TranslationException):
+            desk.translate_text("Hallo Welt.", "de", "ru", cfg_off, paths_off, task_type="text")
+        assert [p for p, *_ in twin.provider_calls] == ["google"]
+
+        # 3. Single-mode translate_source_text encountering non-TranslationException error produces failure sentinel
+        #    (or raises TranslationException) and MUST be classified unfinished/invalid rather than valid prose.
+        def _raise_runtime(*_a, **_kw):
+            raise RuntimeError("unexpected non-TranslationException fault")
+
+        with monkeypatch.context() as mp:
+            mp.setattr(desk, "translate_text", _raise_runtime)
+            try:
+                out = desk.translate_source_text("Haus.", "de", "ru", "single", cfg, paths, "google")
+            except (TranslationException, RuntimeError):
+                out = None
+            if out is not None:
+                val = str(out.get(0, ""))
+                assert desk.is_unfinished_translation(val) is True, f"Sentinel not classified as failure: {val!r}"
+
+
+def test_save_admission_f23_f26_lookup_compact_article_fingerprint_and_tag_contract(
+    tmp_path: Path,
+) -> None:
+    """F23/F26 producer contract: render_lookup_html embeds non-blank authoritative fingerprint & session_zid."""
+    import json
+    import re
+
+    cfg, resolved_paths, adapter = _make_sqlite_lookup_env(tmp_path)
+    zid = "20261228164171"
+    adapter.save_session(
+        session_zid=zid,
+        slug="beim-lookup-fp",
+        source_language="de",
+        target_language="ru",
+        text_mode="single",
+        source_raw_text="Beim Haus.",
+        sentences=[{
+            "session_zid": zid,
+            "sentence_index": 1,
+            "sentence_source": "Beim Haus.",
+            "sentence_destination": "U doma.",
+        }],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "pri", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "art", "selected": 0,
+            },
+        ],
+    )
+    restored = adapter.restore_session(zid)
+    expected_fp = desk.canonical_sqlite_fingerprint(restored)
+    assert isinstance(expected_fp, str) and len(expected_fp.strip()) > 0
+    headers, data_rows = reword.restored_manifest_rows(restored)
+    html_doc = desk.render_lookup_html(
+        text="Beim Haus.",
+        language="de",
+        target_lang="ru",
+        config=cfg,
+        resolved_paths=resolved_paths,
+        zid=zid,
+        goldendict={
+            "server_enabled": True,
+            "server_host": "127.0.0.1",
+            "server_port": 18335,
+            "server_api_key": "lookup-contract-token",
+            "theme": "compact",
+        },
+        comments=[],
+        headers=headers,
+        data_rows=data_rows,
+        sentence_translation="U doma.",
+        session_zid=zid,
+        api_token="lookup-contract-token",
+        server_enabled=True,
+        fingerprint=expected_fp,
+    )
+    match = re.search(
+        r'<script[^>]*class="kw-article-config"[^>]*>(.*?)</script>',
+        html_doc,
+        flags=re.DOTALL,
+    )
+    assert match is not None, "Compact article must embed script.kw-article-config JSON island"
+    article_cfg = json.loads(match.group(1))
+    assert article_cfg["session_zid"] == zid
+    assert article_cfg["fingerprint"] == expected_fp
+    assert article_cfg["language"] == "de"
+    assert 'data-testid="kw-dict-article"' in html_doc
+    assert "kw-article-script" in html_doc

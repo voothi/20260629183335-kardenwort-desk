@@ -5432,3 +5432,585 @@ def test_save_admission_f20_http_retry_ownership_and_late_result_protection(tmp_
             f"F20: Late Retry overwrote manual override: {w3_after}"
         )
         assert next(w for w in w3_after if w["id"] == id3_der)["word_destination"] == "art"
+
+
+# =============================================================================
+# Phase 1D (Tasks 1.15-1.16): F21/F22 Re-text Ordering & F24/D14 Failover/Preference
+# =============================================================================
+
+
+@pytest.mark.parametrize("backend", ["sqlite", "tsv"])
+def test_save_admission_f21_f22_http_retext_admission_order_sqlite_and_tsv(
+    tmp_path: Path, backend: str
+) -> None:
+    """F21/F22 HTTP RED: Latest admitted Re-text wins across SQLite & TSV dual destinations + monotonic retext_seq."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    real_mapping_text = (ROOT_DIR / "anki-mapping.ini").read_text(encoding="utf-8")
+    real_mapping = desk.load_anki_mapping(ROOT_DIR / "anki-mapping.ini")
+    headers_92 = list(real_mapping["fields"].keys())
+    zid = "20261228164151" if backend == "sqlite" else "20261228164152"
+    specs = [
+        ("1", "Haus", "house", "Haus eins.", "OldMain1", "OldPad1"),
+        ("2", "Baum", "tree", "Baum zwei.", "OldMain2", "OldPad2"),
+    ]
+
+    first_entered = threading.Event()
+    release_first = threading.Event()
+    guard = threading.Lock()
+    invocations: list[str] = []
+
+    def _gated_translate(provider: str, text: str, _src: str, _tgt: str) -> str:
+        with guard:
+            invocations.append(provider)
+            call_num = len(invocations)
+        if call_num == 1:
+            first_entered.set()
+            assert release_first.wait(timeout=10.0), "Timed out waiting to release first Re-text provider"
+        tag = f"V{call_num}"
+        return "\n".join(f"{tag} {provider}: {line}" for line in text.splitlines())
+
+    def _expected_dual(tag: str) -> dict[int, tuple[str, str]]:
+        m1 = f"{tag} google: Haus eins."
+        m2 = f"{tag} google: Baum zwei."
+        padded = desk.pad_translated_sentences([m1, m2], words_before=1, words_after=1, max_words=0)
+        assert padded[0] != m1 and padded[1] != m2
+        return {1: (m1, padded[0]), 2: (m2, padded[1])}
+
+    with _reword_world(
+        tmp_path,
+        backend=backend,
+        mapping_text=real_mapping_text,
+        seed_default=False,
+        failover_strategy="strict",
+        text_chain="google",
+    ) as env:
+        env.trans_twin._translate_fn = _gated_translate
+        env.config.set("settings", "anki_context_mode", "both")
+        env.config.set("settings", "anki_translated_context_words_before", "1")
+        env.config.set("settings", "anki_translated_context_words_after", "1")
+        _seed_real_92col_session(env, zid, headers_92, specs, text="Haus eins.\nBaum zwei.")
+        if backend == "tsv":
+            env.tsv_path(zid).with_suffix(".txt").write_text("Haus eins.\nBaum zwei.", encoding="utf-8")
+
+        if backend == "sqlite":
+            before_words = [
+                (w["id"], w["lemma"], w["word_destination"], w["selected"])
+                for w in env.adapter.db.get_words_by_session(zid)
+            ]
+
+        sse_ch = env.subscribe(zid)
+
+        def _send_retext(req_id: str) -> tuple[int, dict[str, Any]]:
+            return _post_json(
+                env.port,
+                "/session/retext",
+                {
+                    "session_zid": zid,
+                    "language": "de",
+                    "text_mode": "multi",
+                    "retext_request_id": req_id,
+                },
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut_old = pool.submit(_send_retext, "early:1")
+            try:
+                assert first_entered.wait(timeout=5.0), "First Re-text never entered provider"
+                st_new, body_new = _send_retext("later:1")
+                assert st_new == 200, (st_new, body_new)
+                data_new = body_new["data"]
+            finally:
+                release_first.set()
+            st_old, body_old = fut_old.result(timeout=12.0)
+
+        exp_v2 = _expected_dual("V2")
+        # Cold durable storage (both main and padded destinations) MUST retain V2, never V1
+        if backend == "sqlite":
+            reopened = desk.SqliteStorageAdapter(
+                config=env.config,
+                resolved_paths=env.paths,
+                db_path=env.paths["sqlite_db_path"],
+                read_only=True,
+            )
+            db_sents = {
+                s["sentence_index"]: (s["sentence_destination"], s["sentence_destination2"])
+                for s in reopened.db.get_sentences_by_session(zid)
+            }
+            assert db_sents == exp_v2, f"F21 SQLite overwrite by older Re-text: {db_sents}"
+            provs = [s.get("text_provenance") for s in reopened.db.get_sentences_by_session(zid)]
+            assert provs == ["live:google", "live:google"], provs
+            after_words = [
+                (w["id"], w["lemma"], w["word_destination"], w["selected"])
+                for w in reopened.db.get_words_by_session(zid)
+            ]
+            assert after_words == before_words
+        else:
+            _, disk_h, disk_r = desk.load_tsv_rows(env.tsv_path(zid))
+            disk_dual = _sentence_cols_by_index(disk_h, disk_r)
+            assert disk_dual == exp_v2, f"F21 TSV overwrite by older Re-text: {disk_dual}"
+
+        seq_new = data_new.get("retext_seq")
+        assert isinstance(seq_new, int) and not isinstance(seq_new, bool) and seq_new >= 2, (
+            f"F21/F22: /session/retext must emit monotonic integer retext_seq >= 2: {data_new}"
+        )
+
+        # Warm cache & authoritative /session/status must retain V2 and monotonic retext_seq
+        warm = env.arbiter.sessions[zid]
+        assert _sentence_cols_by_index(warm["headers"], warm["data_rows"]) == exp_v2
+        st_stat, body_stat = _get_json(env.port, f"/session/status?zid={zid}&committed=1")
+        assert st_stat == 200, (st_stat, body_stat)
+        stat_data = body_stat["data"]
+        assert isinstance(stat_data.get("retext_seq"), int) and stat_data["retext_seq"] >= seq_new, stat_data
+        assert all("V2 " in s["sentence_destination"] for s in stat_data["sentences"]), stat_data["sentences"]
+
+        # Superseded request MUST NOT publish V1 as latest committed success over HTTP or SSE
+        if st_old == 200:
+            old_data = body_old.get("data") or {}
+            assert old_data.get("status") == "skipped" or all(
+                "V1 " not in str(v) for v in (old_data.get("sentences") or {}).values()
+            ), f"Superseded Re-text published V1 as committed success: {body_old}"
+        else:
+            assert st_old in (409,), (st_old, body_old)
+
+        emitted = _drain(sse_ch)
+        v1_publishes = [
+            ev for ev in emitted
+            if ev.get("stage") == "translated_text"
+            and ev.get("status") == "success"
+            and "V1 " in str(ev.get("translatedText") or ev.get("translated_text") or "")
+        ]
+        assert v1_publishes == [], f"Superseded Re-text emitted stale V1 SSE success: {v1_publishes}"
+        assert invocations == ["google", "google"]
+
+
+def test_save_admission_f21_f22_http_older_retext_after_newer_failure_and_deleted_session(
+    tmp_path: Path,
+) -> None:
+    """F21 HTTP RED: Older Re-text blocked after newer failure; deleted/trashed mid-flight returns 404 & evicts."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    with _reword_world(
+        tmp_path,
+        backend="sqlite",
+        seed_default=False,
+        failover_strategy="strict",
+        text_chain="google",
+    ) as env:
+        if not env.config.has_section("translation"):
+            env.config.add_section("translation")
+        env.config.set("translation", "translation_max_retries", "1")
+        db_path = Path(env.paths["sqlite_db_path"])
+
+        # Case 1: Newer accepted Re-text fails (503 strict) while older provider call is still in flight
+        zid_fail = "20261228164153"
+        env.seed(zid_fail, BASE_ROWS, text="Haus.\nBaum.", text_mode="multi")
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        orig_fn = env.trans_twin._translate_fn
+
+        def _gate_first_fail(provider: str, text: str, _src: str, _tgt: str) -> str:
+            first_entered.set()
+            assert release_first.wait(timeout=10.0)
+            return "\n".join(f"V1_STALE {provider}: {line}" for line in text.splitlines())
+
+        env.trans_twin._translate_fn = _gate_first_fail
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                fut_old = pool.submit(
+                    _post_json,
+                    env.port,
+                    "/session/retext",
+                    {"session_zid": zid_fail, "language": "de", "text_mode": "multi", "retext_request_id": "old:f1"},
+                )
+                try:
+                    assert first_entered.wait(timeout=5.0), "Older Re-text did not enter provider"
+                    env.trans_twin.set_provider_mode("google", "503")
+                    st_new, body_new = _post_json(
+                        env.port,
+                        "/session/retext",
+                        {
+                            "session_zid": zid_fail,
+                            "language": "de",
+                            "text_mode": "multi",
+                            "retext_request_id": "new:f2",
+                        },
+                    )
+                    assert st_new >= 400 and body_new["error_code"] == "DESK_FAILED", (st_new, body_new)
+                finally:
+                    env.trans_twin.set_provider_mode("google", "ok")
+                    release_first.set()
+                st_old, body_old = fut_old.result(timeout=12.0)
+        finally:
+            env.trans_twin._translate_fn = orig_fn
+
+        reopened = desk.SqliteStorageAdapter(
+            config=env.config, resolved_paths=env.paths, db_path=db_path, read_only=True
+        )
+        sents_fail = [
+            (s["sentence_index"], s["sentence_destination"], s["sentence_destination2"])
+            for s in reopened.db.get_sentences_by_session(zid_fail)
+        ]
+        assert sents_fail == [(1, "Old one.", "Old one."), (2, "Old two.", "Old two.")], (
+            f"F21: Superseded older Re-text overwrote durable baseline after newer failure: {sents_fail}"
+        )
+        assert st_old in (200, 409), (st_old, body_old)
+        if st_old == 200:
+            assert (body_old.get("data") or {}).get("status") == "skipped", body_old
+
+        # Case 2: Soft-deleted (trashed) AND hard-deleted sessions mid-flight refuse with 404 NOT_FOUND & evict cache
+        for mode, zid_del in (("soft_delete", "20261228164154"), ("hard_delete", "20261228164155")):
+            env.seed(zid_del, BASE_ROWS, text="Haus.\nBaum.", text_mode="multi")
+            del_entered = threading.Event()
+            del_release = threading.Event()
+
+            def _gate_del(
+                provider: str,
+                text: str,
+                _src: str,
+                _tgt: str,
+                _ent=del_entered,
+                _rel=del_release,
+            ) -> str:
+                _ent.set()
+                assert _rel.wait(timeout=10.0)
+                return "\n".join(f"GHOST {provider}: {line}" for line in text.splitlines())
+
+            env.trans_twin._translate_fn = _gate_del
+            try:
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    fut_del = pool.submit(
+                        _post_json,
+                        env.port,
+                        "/session/retext",
+                        {"session_zid": zid_del, "language": "de", "text_mode": "multi"},
+                    )
+                    try:
+                        assert del_entered.wait(timeout=5.0), f"Re-text ({mode}) did not enter provider"
+                        if mode == "soft_delete":
+                            assert env.adapter.db.soft_delete_session(zid_del) is True
+                        else:
+                            assert env.adapter.db.delete_session(zid_del) is True
+                    finally:
+                        del_release.set()
+                    st_del, body_del = fut_del.result(timeout=12.0)
+            finally:
+                env.trans_twin._translate_fn = orig_fn
+
+            assert st_del == 404 and body_del.get("error_code") == "NOT_FOUND", (
+                f"F21 ({mode}): Expected 404 NOT_FOUND on deleted/trashed session, got {(st_del, body_del)}"
+            )
+            assert zid_del not in env.arbiter.sessions, (
+                f"F21 ({mode}): Deleted/trashed session remained resurrected in arbiter cache"
+            )
+            cold_sents = reopened.db.get_sentences_by_session(zid_del)
+            if mode == "hard_delete":
+                assert cold_sents == [], f"Orphaned sentences written for hard-deleted session: {cold_sents}"
+            else:
+                assert [s["sentence_destination"] for s in cold_sents] == ["Old one.", "Old two."], cold_sents
+
+
+def test_save_admission_f21_f22_http_manual_retext_supersedes_progressive_sentence_stage(
+    tmp_path: Path,
+) -> None:
+    """F21 HTTP RED: Manual Re-text advances progressive generation so delayed _run_sentence_stage cannot overwrite."""
+    zid = "20261228164156"
+    empty_rows = [
+        ["0", "Haus", "Haus", "house", "1", "Haus eins.", "", "/haus/", "noun", "0"],
+        ["0", "Baum", "Baum", "tree", "2", "Baum zwei.", "", "/baum/", "noun", "0"],
+    ]
+    prog_entered = threading.Event()
+    prog_release = threading.Event()
+    guard = threading.Lock()
+    calls: list[str] = []
+
+    def _prog_vs_manual(provider: str, text: str, _src: str, _tgt: str) -> str:
+        with guard:
+            calls.append(provider)
+            idx = len(calls)
+        if idx == 1:
+            prog_entered.set()
+            assert prog_release.wait(timeout=10.0), "Timed out releasing progressive sentence stage"
+            return "\n".join(f"V1_PROG {provider}: {line}" for line in text.splitlines())
+        return "\n".join(f"V2_MANUAL {provider}: {line}" for line in text.splitlines())
+
+    with _reword_world(
+        tmp_path,
+        backend="sqlite",
+        seed_default=False,
+        failover_strategy="strict",
+        text_chain="google",
+    ) as env:
+        env.config.set("triggers", "run_text_translation", "auto")
+        env.config.set("triggers", "run_lemma_base_translation", "manual")
+        env.config.set("triggers", "run_lemma_enrichment", "manual")
+        env.trans_twin._translate_fn = _prog_vs_manual
+        env.seed(zid, empty_rows, text="Haus eins.\nBaum zwei.", text_mode="multi")
+
+        sse_ch = env.subscribe(zid)
+        enq = env.arbiter.enqueue_progressive_translation(
+            session_zid=zid,
+            language="de",
+            target_lang="ru",
+            text_mode="multi",
+            skip_intellifiller=True,
+        )
+        assert enq.get("status") in ("queued", "in_progress"), enq
+        try:
+            assert prog_entered.wait(timeout=5.0), "Progressive _run_sentence_stage never entered provider"
+            with env.arbiter.enrichment_queue._lock:
+                prog_fut = env.arbiter.enrichment_queue._active_progressive_sessions.get(zid)
+            st_man, body_man = _post_json(
+                env.port,
+                "/session/retext",
+                {"session_zid": zid, "language": "de", "text_mode": "multi", "retext_request_id": "manual:1"},
+            )
+            assert st_man == 200, (st_man, body_man)
+            _drain(sse_ch)
+        finally:
+            prog_release.set()
+
+        if prog_fut is not None:
+            prog_fut.result(timeout=10.0)
+
+        reopened = desk.SqliteStorageAdapter(
+            config=env.config,
+            resolved_paths=env.paths,
+            db_path=Path(env.paths["sqlite_db_path"]),
+            read_only=True,
+        )
+        cold_dests = [s["sentence_destination"] for s in reopened.db.get_sentences_by_session(zid)]
+        assert cold_dests == ["V2_MANUAL google: Haus eins.", "V2_MANUAL google: Baum zwei."], (
+            f"F21: Delayed progressive _run_sentence_stage overwrote manual Re-text: {cold_dests}"
+        )
+        st_stat, body_stat = _get_json(env.port, f"/session/status?zid={zid}&committed=1")
+        assert st_stat == 200, body_stat
+        assert [s["sentence_destination"] for s in body_stat["data"]["sentences"]] == cold_dests
+        late_prog_evts = [
+            ev for ev in _drain(sse_ch)
+            if "V1_PROG" in str(ev.get("translatedText") or ev.get("translated_text") or ev.get("sentences") or "")
+        ]
+        assert late_prog_evts == [], f"Superseded progressive stage emitted V1_PROG SSE event: {late_prog_evts}"
+
+
+def test_save_admission_f21_f22_http_separate_sessions_concurrent_control(tmp_path: Path) -> None:
+    """F21 HTTP positive control: Independent sessions run Re-text concurrently without blocking or superseding."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    zid_a = "20261228164157"
+    zid_b = "20261228164158"
+    rows_a = [
+        ["0", "Haus", "Haus", "house", "1", "Alpha eins.", "OldA1.", "/h/", "n", "0"],
+        ["0", "Baum", "Baum", "tree", "2", "Alpha zwei.", "OldA2.", "/b/", "n", "0"],
+    ]
+    rows_b = [
+        ["0", "Kind", "Kind", "child", "1", "Beta eins.", "OldB1.", "/k/", "n", "0"],
+        ["0", "Buch", "Buch", "book", "2", "Beta zwei.", "OldB2.", "/b/", "n", "0"],
+    ]
+    a_entered = threading.Event()
+    a_release = threading.Event()
+
+    def _session_gated(provider: str, text: str, _src: str, _tgt: str) -> str:
+        if "Alpha" in text:
+            a_entered.set()
+            assert a_release.wait(timeout=10.0)
+            return "\n".join(f"SESS_A {provider}: {line}" for line in text.splitlines())
+        return "\n".join(f"SESS_B {provider}: {line}" for line in text.splitlines())
+
+    with _reword_world(
+        tmp_path,
+        backend="sqlite",
+        seed_default=False,
+        failover_strategy="strict",
+        text_chain="google",
+    ) as env:
+        env.trans_twin._translate_fn = _session_gated
+        env.seed(zid_a, rows_a, text="Alpha eins.\nAlpha zwei.", text_mode="multi")
+        env.seed(zid_b, rows_b, text="Beta eins.\nBeta zwei.", text_mode="multi")
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            fut_a = pool.submit(
+                _post_json,
+                env.port,
+                "/session/retext",
+                {"session_zid": zid_a, "language": "de", "text_mode": "multi"},
+            )
+            try:
+                assert a_entered.wait(timeout=5.0), "Session A Re-text did not enter provider"
+                st_b, body_b = _post_json(
+                    env.port,
+                    "/session/retext",
+                    {"session_zid": zid_b, "language": "de", "text_mode": "multi"},
+                )
+                assert st_b == 200, (st_b, body_b)
+            finally:
+                a_release.set()
+            st_a, body_a = fut_a.result(timeout=10.0)
+            assert st_a == 200, (st_a, body_a)
+
+        reopened = desk.SqliteStorageAdapter(
+            config=env.config,
+            resolved_paths=env.paths,
+            db_path=Path(env.paths["sqlite_db_path"]),
+            read_only=True,
+        )
+        assert [s["sentence_destination"] for s in reopened.db.get_sentences_by_session(zid_a)] == [
+            "SESS_A google: Alpha eins.",
+            "SESS_A google: Alpha zwei.",
+        ]
+        assert [s["sentence_destination"] for s in reopened.db.get_sentences_by_session(zid_b)] == [
+            "SESS_B google: Beta eins.",
+            "SESS_B google: Beta zwei.",
+        ]
+
+
+def test_save_admission_f24_d14_http_retext_strict_offline_fallback_and_sentinel(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """F24 HTTP RED: strict/offline_fallback forbid secondary calls on 429; error sentinel never persists."""
+    monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+
+    with _reword_world(
+        tmp_path / "strict_and_off",
+        backend="sqlite",
+        seed_default=False,
+        failover_strategy="strict",
+        text_chain="google, deepl",
+    ) as env:
+        if not env.config.has_section("translation"):
+            env.config.add_section("translation")
+        env.config.set("translation", "translation_max_retries", "1")
+        zid = "20261228164161"
+        env.seed(zid, BASE_ROWS, text="Haus.\nBaum.", text_mode="multi")
+        before = env.adapter.db.get_sentences_by_session(zid)
+
+        # 1. strict WITH explicit text_reprocess_provider = google on Google 429
+        env.config.set("pipeline", "failover_strategy", "strict")
+        env.config.set("pipeline", "text_provider_chain", "google, deepl")
+        env.config.set("pipeline", "text_reprocess_provider", "google")
+        desk.clear_provider_cooldowns(config=env.config, resolved_paths=env.paths)
+        env.trans_twin.provider_calls.clear()
+        env.trans_twin.set_provider_mode("google", "429")
+        st_s1, body_s1 = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        calls_s1 = [p for p, *_ in env.trans_twin.provider_calls]
+        assert st_s1 >= 400 and set(calls_s1) == {"google"}, (st_s1, calls_s1, body_s1)
+        assert env.adapter.db.get_sentences_by_session(zid) == before
+
+        # 2. strict WITHOUT text_reprocess_provider on Google 429
+        env.config.remove_option("pipeline", "text_reprocess_provider")
+        desk.clear_provider_cooldowns(config=env.config, resolved_paths=env.paths)
+        env.trans_twin.provider_calls.clear()
+        st_s2, body_s2 = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        calls_s2 = [p for p, *_ in env.trans_twin.provider_calls]
+        assert st_s2 >= 400 and set(calls_s2) == {"google"}, (st_s2, calls_s2, body_s2)
+        assert env.adapter.db.get_sentences_by_session(zid) == before
+
+        # 3. offline_fallback with online host probes on Google 429 (must NOT call deepl OR argos)
+        env.config.set("pipeline", "failover_strategy", "offline_fallback")
+        env.config.set("pipeline", "text_provider_chain", "google, deepl, argos")
+        env.config.set("pipeline", "text_reprocess_provider", "google")
+        env.config.set("pipeline", "fast_connectivity_check_ips", "8.8.8.8")
+        desk.clear_provider_cooldowns(config=env.config, resolved_paths=env.paths)
+        env.trans_twin.provider_calls.clear()
+        st_off, body_off = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        calls_off = [p for p, *_ in env.trans_twin.provider_calls]
+        assert st_off >= 400 and set(calls_off) == {"google"}, (st_off, calls_off, body_off)
+        assert env.adapter.db.get_sentences_by_session(zid) == before
+        env.trans_twin.set_provider_mode("google", "ok")
+
+    # 4. Single-mode non-TranslationException producing [Translation Error: ...] sentinel MUST fail, never persist
+    for backend in ("sqlite", "tsv"):
+        with _reword_world(
+            tmp_path / f"sentinel_{backend}",
+            backend=backend,
+            seed_default=False,
+            failover_strategy="strict",
+            text_chain="google",
+        ) as env_s:
+            zid_s = "20261228164162" if backend == "sqlite" else "20261228164163"
+            single_row = [["0", "Haus", "Haus", "house", "1", "Das Haus.", "Old single.", "/h/", "n", "0"]]
+            env_s.seed(zid_s, single_row, text="Das Haus.", text_mode="single")
+            before_snap = env_s.snapshot()
+
+            def _raise_generic(*_args, **_kwargs):
+                raise RuntimeError("synthetic upstream socket breakdown")
+
+            with monkeypatch.context() as mp:
+                mp.setattr(desk, "translate_text", _raise_generic)
+                st_sent, body_sent = _post_json(
+                    env_s.port,
+                    "/session/retext",
+                    {"session_zid": zid_s, "language": "de", "text_mode": "single"},
+                )
+            assert st_sent >= 400 and body_sent.get("error_code") == "DESK_FAILED", (backend, st_sent, body_sent)
+            assert env_s.snapshot() == before_snap, f"F24 ({backend}): Sentinel string persisted to storage"
+
+
+def test_save_admission_f24_d14_http_chain_fallback_and_locked_preference_controls(tmp_path: Path) -> None:
+    """F24/D14 HTTP controls: chain failover isolates lemma cooldown; repeated Re-text preserves preference (D14)."""
+    with _reword_world(
+        tmp_path,
+        backend="sqlite",
+        seed_default=False,
+        failover_strategy="chain",
+        text_chain="google, deepl, argos",
+        lemma_chain="google, deepl",
+    ) as env:
+        if not env.config.has_section("translation"):
+            env.config.add_section("translation")
+        env.config.set("translation", "translation_max_retries", "1")
+        zid = "20261228164164"
+        env.seed(zid, BASE_ROWS, text="Haus.\nBaum.", text_mode="multi")
+
+        # 1. Chain fallback on Google 429 stores DeepL + live:deepl provenance & keeps lemma cooldown isolated
+        env.config.set("pipeline", "failover_strategy", "chain")
+        env.config.set("pipeline", "text_reprocess_provider", "google")
+        desk.clear_provider_cooldowns(config=env.config, resolved_paths=env.paths)
+        env.trans_twin.provider_calls.clear()
+        env.trans_twin.set_provider_mode("google", "429")
+        st_ch, body_ch = _post_json(
+            env.port, "/session/retext", {"session_zid": zid, "language": "de", "text_mode": "multi"}
+        )
+        assert st_ch == 200, (st_ch, body_ch)
+        calls_ch = [p for p, *_ in env.trans_twin.provider_calls]
+        assert calls_ch[0] == "google" and "deepl" in calls_ch, calls_ch
+        sents_ch = env.adapter.db.get_sentences_by_session(zid)
+        assert [s["sentence_destination"] for s in sents_ch] == ["deepl: Haus.", "deepl: Baum."], sents_ch
+        assert [s["text_provenance"] for s in sents_ch] == ["live:deepl", "live:deepl"], sents_ch
+        assert desk.is_provider_cooled_down(
+            "google", config=env.config, resolved_paths=env.paths, task_type="lemma"
+        ) is False
+
+        # 2. Owner-locked D14: 3 consecutive successful manual Re-text calls preserve configured preference
+        env.trans_twin.set_provider_mode("google", "ok")
+        for has_pref in (True, False):
+            desk.clear_provider_cooldowns(config=env.config, resolved_paths=env.paths)
+            if has_pref:
+                env.config.set("pipeline", "text_reprocess_provider", "google")
+            elif env.config.has_option("pipeline", "text_reprocess_provider"):
+                env.config.remove_option("pipeline", "text_reprocess_provider")
+            env.trans_twin.provider_calls.clear()
+            for idx in range(3):
+                st_rep, body_rep = _post_json(
+                    env.port,
+                    "/session/retext",
+                    {
+                        "session_zid": zid,
+                        "language": "de",
+                        "text_mode": "multi",
+                        "retext_request_id": f"d14-{int(has_pref)}:{idx}",
+                    },
+                )
+                assert st_rep == 200, (has_pref, idx, st_rep, body_rep)
+            called = [p for p, *_ in env.trans_twin.provider_calls]
+            assert called == ["google", "google", "google"], (has_pref, called)
+            assert [s["text_provenance"] for s in env.adapter.db.get_sentences_by_session(zid)] == [
+                "live:google",
+                "live:google",
+            ]

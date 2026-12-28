@@ -489,3 +489,358 @@ def test_save_admission_f20_ui_newer_edit_during_retry_preserved(
         release.set()
         e2e_world.twins.translation._translate_fn = orig_fn
         page_b.close()
+
+
+# =============================================================================
+# Phase 1D (Tasks 1.15-1.16): F21/F22 Re-text Order/Reconciliation & F24/D14 Routing
+# =============================================================================
+
+
+def _save_and_restore_pipeline_config(e2e_world: E2EWorld) -> dict[tuple[str, str], str | None]:
+    keys = [
+        ("pipeline", "text_provider_chain"),
+        ("pipeline", "text_reprocess_provider"),
+        ("pipeline", "failover_strategy"),
+        ("pipeline", "fast_connectivity_check_ips"),
+        ("translation", "translation_max_retries"),
+    ]
+    return {
+        (sec, opt): e2e_world.config.get(sec, opt, fallback=None)
+        for sec, opt in keys
+    }
+
+
+def _restore_pipeline_config(e2e_world: E2EWorld, saved: dict[tuple[str, str], str | None]) -> None:
+    for (sec, opt), val in saved.items():
+        if val is None:
+            if e2e_world.config.has_option(sec, opt):
+                e2e_world.config.remove_option(sec, opt)
+        else:
+            if not e2e_world.config.has_section(sec):
+                e2e_world.config.add_section(sec)
+            e2e_world.config.set(sec, opt, val)
+
+
+def test_save_admission_f21_f22_ui_slow_earlier_retext_retains_newer_v2(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F21 UI RED: Two windows click Re-text; slow earlier provider cannot overwrite newer V2 in SQLite or UI."""
+    import threading
+
+    saved_cfg = _save_and_restore_pipeline_config(e2e_world)
+    orig_fn = e2e_world.twins.translation._translate_fn
+    try:
+        e2e_world.config.set("pipeline", "text_provider_chain", "google, deepl, argos")
+        e2e_world.config.set("pipeline", "text_reprocess_provider", "google")
+        e2e_world.config.set("pipeline", "failover_strategy", "strict")
+
+        zid1 = e2e_world.seed_two_sentence_session("20261228164201")
+        calls_1: list[str] = []
+        first_hit = threading.Event()
+        release_1 = threading.Event()
+        lock_1 = threading.Lock()
+
+        def _gated_f21(provider: str, text: str, _s: str, _t: str) -> str:
+            with lock_1:
+                calls_1.append(provider)
+                idx = len(calls_1)
+            if idx == 1:
+                first_hit.set()
+                assert release_1.wait(timeout=10.0)
+            return "\n".join(f"V{idx} {provider}: {line}" for line in text.splitlines())
+
+        e2e_world.twins.translation._translate_fn = _gated_f21
+        e2e_world.open_desk(e2e_page, zid1, wait_sse=True)
+        _, page_b, _ = e2e_world.open_window()
+        e2e_world.open_desk(page_b, zid1, wait_sse=True)
+
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext")):
+            e2e_page.get_by_test_id("kw-btn-retext").click()
+            try:
+                assert first_hit.wait(timeout=5.0), "Window 1 Re-text never entered provider"
+                with page_b.expect_response(lambda r: r.url.endswith("/session/retext")) as r2:
+                    page_b.get_by_test_id("kw-btn-retext").click()
+                assert r2.value.status == 200
+                expect(page_b.get_by_test_id("kw-btn-retext")).to_be_enabled()
+                assert all(s["sentence_destination"].startswith("V2 ") for s in e2e_world.get_sentences(zid1))
+            finally:
+                release_1.set()
+        expect(e2e_page.get_by_test_id("kw-btn-retext")).to_be_enabled()
+        assert all(s["sentence_destination"].startswith("V2 ") for s in e2e_world.get_sentences(zid1)), (
+            f"F21 UI: Older Re-text overwrote V2 in SQLite: {e2e_world.get_sentences(zid1)}"
+        )
+        assert [s.get("text_provenance") for s in e2e_world.get_sentences(zid1)] == ["live:google", "live:google"]
+        assert calls_1 == ["google", "google"]
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+    finally:
+        e2e_world.twins.translation._translate_fn = orig_fn
+        _restore_pipeline_config(e2e_world, saved_cfg)
+
+
+def test_save_admission_f21_f22_ui_late_reply_reconciles_sse_active_and_dropped(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F22 UI RED: Late V1 HTTP reply reconciles to V2 across tabs with SSE active AND dropped, keeping pending edit."""
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import (
+        _edit_cell_and_enter,
+        _sorted_words,
+        _wait_for_held_route,
+    )
+
+    saved_cfg = _save_and_restore_pipeline_config(e2e_world)
+    orig_fn = e2e_world.twins.translation._translate_fn
+    try:
+        e2e_world.config.set("pipeline", "text_provider_chain", "google, deepl, argos")
+        e2e_world.config.set("pipeline", "text_reprocess_provider", "google")
+        e2e_world.config.set("pipeline", "failover_strategy", "strict")
+
+        # Case 1 (F22 SSE active + pending word edit preserved): Held V1 HTTP reply arrives after V2 commits
+        zid2 = e2e_world.seed_two_sentence_session("20261228164202")
+        calls_2: list[str] = []
+
+        def _seq_f22(provider: str, text: str, _s: str, _t: str) -> str:
+            calls_2.append(provider)
+            idx = len(calls_2)
+            return "\n".join(f"V{idx} {provider}: {line}" for line in text.splitlines())
+
+        e2e_world.twins.translation._translate_fn = _seq_f22
+        e2e_world.open_desk(e2e_page, zid2, wait_sse=True)
+        _, page_c, _ = e2e_world.open_window()
+        e2e_world.open_desk(page_c, zid2, wait_sse=True)
+
+        held_2: list = []
+        e2e_page.route("**/session/retext", lambda route: held_2.append(route), times=1)
+        try:
+            e2e_page.get_by_test_id("kw-btn-retext").click()
+            _wait_for_held_route(e2e_page, held_2, 1)
+            earlier_resp = held_2[0].fetch()
+            assert earlier_resp.status == 200
+            assert all(s["sentence_destination"].startswith("V1 ") for s in e2e_world.get_sentences(zid2))
+
+            # User enters an unrelated pending word edit in Window 1 while V1 reply is held
+            e2e_page.get_by_test_id("kw-tab-chip-2").click()
+            _edit_cell_and_enter(e2e_page, "kw-cell-translation", "pending-word-edit-f22", row_index=0)
+
+            # Window 2 commits V2
+            with page_c.expect_response(lambda r: r.url.endswith("/session/retext")) as r_v2:
+                page_c.get_by_test_id("kw-btn-retext").click()
+            assert r_v2.value.status == 200
+            assert all(s["sentence_destination"].startswith("V2 ") for s in e2e_world.get_sentences(zid2))
+
+            # Release delayed V1 reply into Window 1
+            with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext")):
+                held_2[0].fulfill(response=earlier_resp)
+            expect(e2e_page.get_by_test_id("kw-btn-retext")).to_be_enabled()
+        finally:
+            e2e_page.unroute("**/session/retext")
+
+        # Window 1 MUST reconcile to V2 across cards and Overview WITHOUT extra translation or erasing pending edit
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+        assert "V1 " not in e2e_page.get_by_test_id("kw-translation-container").inner_text()
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("pending-word-edit-f22")
+        assert calls_2 == ["google", "google"], f"Reconciliation dispatched extra translation: {calls_2}"
+        assert e2e_page.evaluate("window.onSaveClick(false)") is True
+        assert _sorted_words(e2e_world, zid2)[0]["word_destination"] == "pending-word-edit-f22"
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+
+        # Case 2 (F22 SSE DROPPED / BLOCKED): Held V1 HTTP reply still reconciles to V2 via /session/status
+        zid3 = e2e_world.seed_two_sentence_session("20261228164203")
+        calls_3: list[str] = []
+
+        def _seq_f22_nosse(provider: str, text: str, _s: str, _t: str) -> str:
+            calls_3.append(provider)
+            idx = len(calls_3)
+            return "\n".join(f"V{idx} {provider}: {line}" for line in text.splitlines())
+
+        e2e_world.twins.translation._translate_fn = _seq_f22_nosse
+        e2e_page.route("**/api/v1/events**", lambda route: route.abort("failed"))
+        try:
+            e2e_world.open_desk(e2e_page, zid3, wait_sse=False)
+            _, page_d, _ = e2e_world.open_window()
+            e2e_world.open_desk(page_d, zid3, wait_sse=True)
+
+            held_3: list = []
+            e2e_page.route("**/session/retext", lambda route: held_3.append(route), times=1)
+            try:
+                e2e_page.get_by_test_id("kw-btn-retext").click()
+                _wait_for_held_route(e2e_page, held_3, 1)
+                earlier_3 = held_3[0].fetch()
+                assert earlier_3.status == 200
+                assert all(s["sentence_destination"].startswith("V1 ") for s in e2e_world.get_sentences(zid3))
+
+                with page_d.expect_response(lambda r: r.url.endswith("/session/retext")) as r3_v2:
+                    page_d.get_by_test_id("kw-btn-retext").click()
+                assert r3_v2.value.status == 200
+                assert all(s["sentence_destination"].startswith("V2 ") for s in e2e_world.get_sentences(zid3))
+
+                with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext")):
+                    held_3[0].fulfill(response=earlier_3)
+                expect(e2e_page.get_by_test_id("kw-btn-retext")).to_be_enabled()
+            finally:
+                e2e_page.unroute("**/session/retext")
+
+            e2e_page.get_by_test_id("kw-tab-chip-3").click()
+            expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+            e2e_page.get_by_test_id("kw-tab-chip-2").click()
+            expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+            assert "V1 " not in e2e_page.get_by_test_id("kw-translation-container").inner_text()
+            assert calls_3 == ["google", "google"], f"SSE-dropped reconciliation triggered extra provider: {calls_3}"
+        finally:
+            e2e_page.unroute("**/api/v1/events**")
+    finally:
+        e2e_world.twins.translation._translate_fn = orig_fn
+        _restore_pipeline_config(e2e_world, saved_cfg)
+
+
+def test_save_admission_f21_f22_ui_sequential_retext_control(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F22 UI positive control: Ordinary sequential Re-text replies across two windows converge to V2."""
+    saved_cfg = _save_and_restore_pipeline_config(e2e_world)
+    orig_fn = e2e_world.twins.translation._translate_fn
+    try:
+        e2e_world.config.set("pipeline", "text_provider_chain", "google, deepl, argos")
+        e2e_world.config.set("pipeline", "text_reprocess_provider", "google")
+        e2e_world.config.set("pipeline", "failover_strategy", "strict")
+        calls: list[str] = []
+
+        def _seq(provider: str, text: str, _s: str, _t: str) -> str:
+            calls.append(provider)
+            idx = len(calls)
+            return "\n".join(f"V{idx} {provider}: {line}" for line in text.splitlines())
+
+        e2e_world.twins.translation._translate_fn = _seq
+        zid = e2e_world.seed_two_sentence_session("20261228164204")
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+        _, page_b, _ = e2e_world.open_window()
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext") and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-retext").click()
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V1 ")
+
+        with page_b.expect_response(lambda r: r.url.endswith("/session/retext") and r.status == 200):
+            page_b.get_by_test_id("kw-btn-retext").click()
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("V2 ")
+        assert calls == ["google", "google"]
+    finally:
+        e2e_world.twins.translation._translate_fn = orig_fn
+        _restore_pipeline_config(e2e_world, saved_cfg)
+
+
+def test_save_admission_f24_d14_ui_strict_and_offline_fallback_forbid_secondary_provider(
+    e2e_world: E2EWorld,
+    e2e_page,
+    monkeypatch,
+) -> None:
+    """F24 UI RED: strict (with/without preference) and online offline_fallback forbid secondary provider on 429."""
+    import kardenwort_desk as desk
+
+    saved_cfg = _save_and_restore_pipeline_config(e2e_world)
+    monkeypatch.setattr(desk, "is_network_online_multi", lambda *a, **kw: True)
+    try:
+        if not e2e_world.config.has_section("translation"):
+            e2e_world.config.add_section("translation")
+        e2e_world.config.set("translation", "translation_max_retries", "1")
+        zid = e2e_world.seed_two_sentence_session("20261228164205")
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+        before = e2e_world.get_sentences(zid)
+
+        cases = [
+            ("strict_with_pref", "strict", "google, deepl", "google", ""),
+            ("strict_no_pref", "strict", "google, deepl", None, ""),
+            ("offline_fallback_online", "offline_fallback", "google, deepl, argos", "google", "8.8.8.8"),
+        ]
+        for label, strat, chain, pref, ips in cases:
+            e2e_world.config.set("pipeline", "failover_strategy", strat)
+            e2e_world.config.set("pipeline", "text_provider_chain", chain)
+            e2e_world.config.set("pipeline", "fast_connectivity_check_ips", ips)
+            if pref is None:
+                if e2e_world.config.has_option("pipeline", "text_reprocess_provider"):
+                    e2e_world.config.remove_option("pipeline", "text_reprocess_provider")
+            else:
+                e2e_world.config.set("pipeline", "text_reprocess_provider", pref)
+            desk.clear_provider_cooldowns(config=e2e_world.config, resolved_paths=e2e_world.paths)
+            e2e_world.twins.translation.provider_calls.clear()
+            e2e_world.twins.translation.set_provider_mode("google", "429")
+
+            with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext")) as res_info:
+                e2e_page.get_by_test_id("kw-btn-retext").click()
+            expect(e2e_page.get_by_test_id("kw-btn-retext")).to_be_enabled()
+            names = [entry[0] for entry in e2e_world.twins.translation.provider_calls]
+            assert res_info.value.status >= 400 and names and set(names) == {"google"}, (
+                f"F24 UI ({label}): status={res_info.value.status}, calls={names}"
+            )
+            assert e2e_world.get_sentences(zid) == before, f"F24 UI ({label}): SQLite mutated on refused strategy"
+    finally:
+        e2e_world.twins.translation.set_provider_mode("google", "ok")
+        _restore_pipeline_config(e2e_world, saved_cfg)
+
+
+def test_save_admission_f24_d14_ui_chain_failover_and_locked_preference_controls(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F24/D14 UI controls: chain falls over to DeepL; repeated successful clicks preserve preference (locked D14)."""
+    import kardenwort_desk as desk
+
+    saved_cfg = _save_and_restore_pipeline_config(e2e_world)
+    try:
+        if not e2e_world.config.has_section("translation"):
+            e2e_world.config.add_section("translation")
+        e2e_world.config.set("translation", "translation_max_retries", "1")
+        zid = e2e_world.seed_two_sentence_session("20261228164206")
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+
+        # 1. Chain fallback positive control
+        e2e_world.config.set("pipeline", "failover_strategy", "chain")
+        e2e_world.config.set("pipeline", "text_provider_chain", "google, deepl")
+        e2e_world.config.set("pipeline", "text_reprocess_provider", "google")
+        desk.clear_provider_cooldowns(config=e2e_world.config, resolved_paths=e2e_world.paths)
+        e2e_world.twins.translation.provider_calls.clear()
+        e2e_world.twins.translation.set_provider_mode("google", "429")
+
+        with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext")) as res_ch:
+            e2e_page.get_by_test_id("kw-btn-retext").click()
+        assert res_ch.value.status == 200
+        expect(e2e_page.get_by_test_id("kw-btn-retext")).to_be_enabled()
+        names = [entry[0] for entry in e2e_world.twins.translation.provider_calls]
+        assert "deepl" in names
+        assert all(s.get("text_provenance") == "live:deepl" for s in e2e_world.get_sentences(zid))
+        expect(e2e_page.get_by_test_id("kw-translation-container")).to_contain_text("deepl:")
+
+        # 2. Owner-locked D14: 3 consecutive successful manual Re-text clicks preserve configured preference
+        e2e_world.twins.translation.set_provider_mode("google", "ok")
+        e2e_world.config.set("pipeline", "text_provider_chain", "google, deepl, argos")
+        for pref in ("google", None):
+            desk.clear_provider_cooldowns(config=e2e_world.config, resolved_paths=e2e_world.paths)
+            if pref is None:
+                if e2e_world.config.has_option("pipeline", "text_reprocess_provider"):
+                    e2e_world.config.remove_option("pipeline", "text_reprocess_provider")
+            else:
+                e2e_world.config.set("pipeline", "text_reprocess_provider", pref)
+            e2e_world.twins.translation.provider_calls.clear()
+            for _ in range(3):
+                with e2e_page.expect_response(lambda r: r.url.endswith("/session/retext") and r.status == 200):
+                    e2e_page.get_by_test_id("kw-btn-retext").click()
+                expect(e2e_page.get_by_test_id("kw-btn-retext")).to_be_enabled()
+            called = [entry[0] for entry in e2e_world.twins.translation.provider_calls]
+            assert called == ["google", "google", "google"], (pref, called)
+            assert all(s.get("text_provenance") == "live:google" for s in e2e_world.get_sentences(zid))
+    finally:
+        e2e_world.twins.translation.set_provider_mode("google", "ok")
+        _restore_pipeline_config(e2e_world, saved_cfg)

@@ -10132,3 +10132,309 @@ process.stdout.write(JSON.stringify({ ok: true }));
 """
     )
     assert res == {"ok": True}
+
+
+def test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation() -> None:
+    """F22 pure RetextOperation RED: Late V1 reply reconciles to V2 via retext_seq with SSE active OR dropped."""
+    js_script = r"""
+'use strict';
+const assert = require('assert');
+const fs = require('fs');
+const vm = require('vm');
+
+const ctx = { window: {} };
+vm.runInNewContext(fs.readFileSync('web/js/features/retext.js', 'utf8'), ctx);
+const RetextOperation = ctx.window.RetextOperation;
+assert.strictEqual(typeof RetextOperation.create, 'function');
+
+async function runCase(deliverForeignSse) {
+  const sessionZid = '20261228164132';
+  let sendCalls = 0;
+  let readCalls = 0;
+  let resolveSend = null;
+  const applied = [];
+
+  const op = RetextOperation.create({
+    client: 'win1',
+    capture: () => ({ session: sessionZid, manifest: [1, 2] }),
+    current: (origin) => origin.session === sessionZid,
+    project: () => {},
+    save: () => Promise.resolve(),
+    send: () => {
+      sendCalls += 1;
+      return new Promise((resolve) => { resolveSend = resolve; });
+    },
+    apply: (result) => {
+      applied.push({ text: result.text, sentences: Object.assign({}, result.sentences) });
+    },
+    read: () => {
+      readCalls += 1;
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        data: {
+          status: 'success',
+          session_zid: sessionZid,
+          retext_seq: 2,
+          translatedText: 'V2 s1\nV2 s2',
+          sentences: [
+            { sentence_index: 1, sentence_destination: 'V2 s1', text_provenance: 'live:google' },
+            { sentence_index: 2, sentence_destination: 'V2 s2', text_provenance: 'live:google' },
+          ],
+        },
+      });
+    },
+    recovery: (response, origin) => {
+      const data = response.data;
+      const map = Object.create(null);
+      data.sentences.forEach((s) => { map[s.sentence_index] = s.sentence_destination; });
+      return {
+        payload: data,
+        sentences: RetextOperation.mapping(map, origin.manifest),
+        text: RetextOperation.text(data),
+      };
+    },
+    error: (err) => (err && err.message ? err.message : String(err)),
+    notify: () => {},
+    observe: () => {},
+    dismiss: () => {},
+  });
+
+  const submitPromise = op.submit();
+  await new Promise((r) => setImmediate(r));
+  assert.strictEqual(sendCalls, 1, 'Expected initial send');
+
+  if (deliverForeignSse) {
+    op.ignoreStream({
+      type: 'update',
+      stage: 'translated_text',
+      status: 'success',
+      session_zid: sessionZid,
+      retext_request_id: 'win2:1',
+      retext_seq: 2,
+      translatedText: 'V2 s1\nV2 s2',
+      sentences: { '1': 'V2 s1', '2': 'V2 s2' },
+    });
+  }
+
+  resolveSend({
+    ok: true,
+    status: 200,
+    data: {
+      status: 'success',
+      session_zid: sessionZid,
+      retext_request_id: 'win1:1',
+      retext_seq: 1,
+      translatedText: 'V1 s1\nV1 s2',
+      sentences: { '1': 'V1 s1', '2': 'V1 s2' },
+    },
+  });
+
+  await submitPromise;
+  assert.strictEqual(sendCalls, 1, 'Reconciliation must never dispatch a second translation');
+  assert.ok(readCalls >= 1, 'Expected authoritative read reconciliation (deliverForeignSse=' + deliverForeignSse + ')');
+  assert.ok(
+    applied.every((entry) => entry.sentences[1] !== 'V1 s1' && entry.sentences[2] !== 'V1 s2'),
+    'Late reply must never apply stale V1: ' + JSON.stringify(applied)
+  );
+  assert.ok(applied.length >= 1, 'Expected reconciled V2 state to be applied');
+  const last = applied[applied.length - 1];
+  assert.strictEqual(last.sentences[1], 'V2 s1');
+  assert.strictEqual(last.sentences[2], 'V2 s2');
+}
+
+(async () => {
+  await runCase(true);
+  await runCase(false);
+  process.stdout.write(JSON.stringify({ ok: true, cases: 2 }));
+})().catch((err) => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+    proc = subprocess.run(
+        ["node", "-e", js_script],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Node RetextOperation contract failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    assert json.loads(proc.stdout) == {"ok": True, "cases": 2}
+
+
+def test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission(tmp_path: Path) -> None:
+    """F23 HTTP RED: /api/v1/tag rejects null/blank/non-string fingerprints, alias conflicts & coordinate mismatches."""
+    with _controller_world(tmp_path) as (server_url, server, adapter, _):
+        hdrs = {"X-API-Token": server.api_key}
+        zid = "20261228164172"
+        adapter.save_session(
+            session_zid=zid,
+            slug="tag-f23",
+            source_language="de",
+            target_language="ru",
+            text_mode="multi",
+            source_raw_text="Beim Haus.\nDer Baum.",
+            sentences=[
+                {
+                    "session_zid": zid, "sentence_index": 1,
+                    "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+                },
+                {
+                    "session_zid": zid, "sentence_index": 2,
+                    "sentence_source": "Der Baum.", "sentence_destination": "Derevo.",
+                },
+            ],
+            words=[
+                {
+                    "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                    "pos": "ADP", "word_destination": "pri", "selected": 0,
+                },
+                {
+                    "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                    "pos": "DET", "word_destination": "art", "selected": 0,
+                },
+                {
+                    "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                    "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                    "pos": "NOUN", "word_destination": "derevo", "selected": 0,
+                },
+            ],
+        )
+
+        def _words_state() -> list[tuple[int, str, int]]:
+            return [
+                (w["id"], w["lemma"], int(w["selected"]))
+                for w in sorted(adapter.db.get_words_by_session(zid), key=lambda x: x["id"])
+            ]
+
+        def _cur_fp() -> str:
+            return desk.canonical_sqlite_fingerprint(adapter.restore_session(zid))
+
+        fp0 = _cur_fp()
+        base_body = {
+            "session_zid": zid,
+            "language": "de",
+            "row_id": 0,
+            "sentence_idx": 1,
+            "token_order": 0,
+            "status": True,
+            "occurrence_targets": [{"sentence_idx": 1, "token_order": 0, "target_lemma": "bei"}],
+        }
+
+        # 1. Auth precedence: missing/wrong token returns 403 even on malformed null fingerprint
+        st_unauth, _, pay_unauth = _http_json(
+            f"{server_url}/api/v1/tag",
+            method="POST",
+            headers={"X-API-Token": "wrong-token"},
+            body={**base_body, "fingerprint": None},
+        )
+        assert st_unauth == 403 and pay_unauth["error_code"] == "UNAUTHORIZED", (st_unauth, pay_unauth)
+
+        # 2. Valid current fingerprint positive control tags ONLY word 1 ('bei')
+        st_ok, _, pay_ok = _http_json(
+            f"{server_url}/api/v1/tag",
+            method="POST",
+            headers=hdrs,
+            body={**base_body, "fingerprint": fp0},
+        )
+        assert st_ok == 200, (st_ok, pay_ok)
+        fp1 = pay_ok["data"]["fingerprint"]
+        assert isinstance(fp1, str) and fp1 and fp1 != fp0
+        assert [s for _, _, s in _words_state()] == [1, 0, 0]
+
+        # Untag back to 0 using valid fp1
+        st_clr, _, pay_clr = _http_json(
+            f"{server_url}/api/v1/tag",
+            method="POST",
+            headers=hdrs,
+            body={**base_body, "status": False, "fingerprint": fp1},
+        )
+        assert st_clr == 200, (st_clr, pay_clr)
+        fp_before_rename = pay_clr["data"]["fingerprint"]
+
+        # 3. Reuse spelling 'bei' on sibling word 2 (bei -> neben, der -> bei)
+        for old_l, new_l, rid in (("bei", "neben", 0), ("der", "bei", 1)):
+            st_rn, _, pay_rn = _http_json(
+                f"{server_url}/session/save",
+                method="POST",
+                headers=hdrs,
+                body={
+                    "session_zid": zid,
+                    "language": "de",
+                    "deltas": [{
+                        "row_id": rid, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": old_l, "column": "WordSource", "value": new_l,
+                    }],
+                },
+            )
+            assert st_rn == 200, (st_rn, pay_rn)
+        fp_after_rename = _cur_fp()
+        assert fp_after_rename != fp_before_rename
+        before_bad_tags = _words_state()
+        assert [s for _, _, s in before_bad_tags] == [0, 0, 0]
+
+        # Stale fingerprint returns 409 ROW_STALE with zero mutations
+        st_stale, _, pay_stale = _http_json(
+            f"{server_url}/api/v1/tag",
+            method="POST",
+            headers=hdrs,
+            body={**base_body, "fingerprint": fp_before_rename},
+        )
+        assert st_stale == 409 and pay_stale["error_code"] == "ROW_STALE", (st_stale, pay_stale)
+        assert _words_state() == before_bad_tags
+
+        # 4. Omitted, null, blank, and non-string fingerprint MUST reject with 400 before save_session
+        save_calls: list[Any] = []
+        orig_save = server.arbiter.save_session
+
+        def _spy_save(*args, **kwargs):
+            save_calls.append((args, kwargs))
+            return orig_save(*args, **kwargs)
+
+        server.arbiter.save_session = _spy_save
+        try:
+            invalid_fp_payloads = [
+                dict(base_body),
+                {**base_body, "fingerprint": None},
+                {**base_body, "fingerprint": ""},
+                {**base_body, "fingerprint": "   "},
+                {**base_body, "fingerprint": 12345},
+                {**base_body, "fingerprint": True},
+                {**base_body, "fingerprint": {"fp": fp_after_rename}},
+                # Legacy expected_fingerprint alias invalid values
+                {**base_body, "expected_fingerprint": None},
+                {**base_body, "expected_fingerprint": "   "},
+                {**base_body, "expected_fingerprint": 99},
+                # Conflicting fingerprint + expected_fingerprint pair
+                {**base_body, "fingerprint": fp_after_rename, "expected_fingerprint": fp_before_rename},
+                # Contradictory top-level sentence_idx vs occurrence_targets[*].sentence_idx
+                {**base_body, "sentence_idx": 2, "fingerprint": fp_after_rename},
+            ]
+            for idx, bad_payload in enumerate(invalid_fp_payloads):
+                st_bad, _, pay_bad = _http_json(
+                    f"{server_url}/api/v1/tag",
+                    method="POST",
+                    headers=hdrs,
+                    body=bad_payload,
+                )
+                assert st_bad == 400 and pay_bad.get("error_code") in ("MISSING_FIELD", "INVALID_PAYLOAD"), (
+                    f"F23 case {idx} expected 400 before save_session, got {(st_bad, pay_bad)} for {bad_payload}"
+                )
+                assert _words_state() == before_bad_tags, f"F23 case {idx} mutated storage!"
+            assert save_calls == [], f"F23: save_session invoked on malformed Tag payloads: {len(save_calls)}"
+        finally:
+            server.arbiter.save_session = orig_save
+
+        # 5. Legacy expected_fingerprint alias when fingerprint is omitted succeeds with valid current fp
+        st_alias, _, pay_alias = _http_json(
+            f"{server_url}/api/v1/tag",
+            method="POST",
+            headers=hdrs,
+            body={**base_body, "expected_fingerprint": fp_after_rename},
+        )
+        assert st_alias == 200, (st_alias, pay_alias)
+        assert [s for _, _, s in _words_state()] == [0, 1, 0]

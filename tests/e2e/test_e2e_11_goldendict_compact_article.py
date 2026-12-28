@@ -375,3 +375,245 @@ def test_save_admission_f18_ui_compact_article_tagqueue_drift_stops_export(
             ("bei", "pri"),
             ("Haus", "dom"),
         ]
+
+
+# =============================================================================
+# Phase 1D (Task 1.17): F23/F25/F26 Compact Dictionary Tag & Export Verification
+# =============================================================================
+
+
+def test_save_admission_f23_f26_ui_compact_article_invalid_tag_acks_never_mark_saved(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F26 UI RED: Empty, non-success, foreign-session & blank-fingerprint HTTP 200 Tag replies never mark Saved."""
+    cases = [
+        ("empty_body", {"status": 200, "body": "", "content_type": "application/json"}),
+        ("empty_json", {"status": 200, "body": "{}", "content_type": "application/json"}),
+        (
+            "foreign_session",
+            {
+                "status": 200,
+                "body": '{"status":"success","data":{"session_zid":"20241101120000","fingerprint":"fp-foreign"}}',
+                "content_type": "application/json",
+            },
+        ),
+        (
+            "blank_fingerprint",
+            {
+                "status": 200,
+                "body": None,  # Filled per-session below with matching session_zid and whitespace fingerprint
+                "content_type": "application/json",
+            },
+        ),
+    ]
+
+    for idx, (label, spec) in enumerate(cases, start=1):
+        zid = e2e_world.seed_two_sentence_session(f"2026122816430{idx}")
+        e2e_page.goto(e2e_world.dict_url(zid, theme="compact"), wait_until="domcontentloaded")
+        expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+        status_el = e2e_page.get_by_test_id("kw-dict-status")
+        first_cb = e2e_page.get_by_test_id("kw-dict-tag-checkbox").first
+        export_btn = e2e_page.get_by_test_id("kw-dict-export-btn")
+
+        body_str = spec["body"]
+        if body_str is None:
+            body_str = f'{{"status":"success","data":{{"session_zid":"{zid}","fingerprint":"   "}}}}'
+
+        def _fulfill_tag(route) -> None:
+            route.fulfill(status=spec["status"], body=body_str, content_type=spec["content_type"])
+
+        e2e_page.route("**/api/v1/tag", _fulfill_tag, times=1)
+        try:
+            with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url):
+                first_cb.click()
+            e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        finally:
+            e2e_page.unroute("**/api/v1/tag")
+
+        status_text = status_el.inner_text()
+        ack_flag = first_cb.evaluate("el => Boolean(el._kwAckChecked)")
+        assert "saved" not in status_text.lower(), f"F26 ({label}): Invalid 200 Tag showed Saved: {status_text!r}"
+        assert ack_flag is False, f"F26 ({label}): Invalid 200 Tag advanced _kwAckChecked to True"
+        expect(first_cb).not_to_be_checked()
+        assert not any(w["selected"] for w in e2e_world.get_words(zid)), f"F26 ({label}): SQLite mutated"
+
+        # Subsequent Export against REAL /api/v1/export MUST NOT select row 0 or create a TSV
+        inflight = {"count": 0}
+
+        def _on_req(req) -> None:
+            if "/api/v1/export" in req.url:
+                inflight["count"] += 1
+
+        def _on_done(req) -> None:
+            if "/api/v1/export" in req.url:
+                inflight["count"] = max(0, inflight["count"] - 1)
+
+        e2e_page.on("request", _on_req)
+        e2e_page.on("requestfinished", _on_done)
+        e2e_page.on("requestfailed", _on_done)
+        try:
+            export_btn.click()
+            expect(export_btn).to_be_enabled()
+            e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        finally:
+            e2e_page.remove_listener("request", _on_req)
+            e2e_page.remove_listener("requestfinished", _on_done)
+            e2e_page.remove_listener("requestfailed", _on_done)
+
+        assert not any(w["selected"] for w in e2e_world.get_words(zid)), (
+            f"F26 ({label}): Export after invalid Tag mutated SQLite selection"
+        )
+        assert list(e2e_world.favorites_dir.rglob(f"{zid}*.tsv")) == [], (
+            f"F26 ({label}): Export after invalid Tag created unexpected TSV"
+        )
+
+
+def test_save_admission_f23_f26_ui_compact_article_invalid_export_acks_and_lost_reply(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F25 UI RED: Malformed/foreign 200 Export cannot claim success; lost favorites_saved reply reports uncertainty."""
+    zid = e2e_world.seed_two_sentence_session("20261228164305")
+    e2e_page.goto(e2e_world.dict_url(zid, theme="compact"), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+    status_el = e2e_page.get_by_test_id("kw-dict-status")
+    export_btn = e2e_page.get_by_test_id("kw-dict-export-btn")
+
+    with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("kw-dict-tag-checkbox").first.click()
+    expect(status_el).to_contain_text("Saved")
+
+    # 1. Synthetic empty 200 Export data={} MUST NOT announce 'Export started!' or success
+    e2e_page.route(
+        "**/api/v1/export",
+        lambda route: route.fulfill(status=200, json={"status": "success", "data": {}}),
+        times=1,
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url):
+            export_btn.click()
+        expect(export_btn).to_be_enabled()
+    finally:
+        e2e_page.unroute("**/api/v1/export")
+    msg_empty = status_el.inner_text()
+    cls_empty = status_el.get_attribute("class") or ""
+    assert "started" not in msg_empty.lower() and "is-success" not in cls_empty, (msg_empty, cls_empty)
+
+    # 2. Foreign session_zid + invalid delivery_state + count 42 MUST NOT announce 'Exported 42 cards'
+    e2e_page.route(
+        "**/api/v1/export",
+        lambda route: route.fulfill(
+            status=200,
+            json={
+                "status": "success",
+                "data": {"session_zid": "20241101120000", "exported_count": 42, "delivery_state": "nonsense"},
+            },
+        ),
+        times=1,
+    )
+    try:
+        with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url):
+            export_btn.click()
+        expect(export_btn).to_be_enabled()
+    finally:
+        e2e_page.unroute("**/api/v1/export")
+    msg_foreign = status_el.inner_text()
+    cls_foreign = status_el.get_attribute("class") or ""
+    assert "42" not in msg_foreign and "is-success" not in cls_foreign, (msg_foreign, cls_foreign)
+
+    # 3. Real favorites_saved commit on server with dropped reply reports uncertain outcome, never bare Offline failed
+    captured_real: list[tuple[int, str | None]] = []
+    export_attempts: list[str] = []
+
+    def _drop_after_commit(route) -> None:
+        export_attempts.append(route.request.url)
+        real = route.fetch()
+        captured_real.append((real.status, (real.json().get("data") or {}).get("delivery_state")))
+        route.abort("failed")
+
+    e2e_page.route("**/api/v1/export", _drop_after_commit, times=1)
+    try:
+        export_btn.click()
+        expect(export_btn).to_be_enabled()
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    finally:
+        e2e_page.unroute("**/api/v1/export")
+
+    assert captured_real == [(200, "favorites_saved")], captured_real
+    assert len(list(e2e_world.favorites_dir.rglob(f"{zid}*.tsv"))) == 1
+    assert len(export_attempts) == 1, f"Lost reply must not auto-retry export: {export_attempts}"
+    msg_lost = status_el.inner_text()
+    low_lost = msg_lost.lower()
+    assert low_lost != "offline (export failed)", (
+        f"F25: Committed lost reply reported plain Offline failure: {msg_lost!r}"
+    )
+    assert any(tok in low_lost for tok in ("unknown", "uncertain", "verify", "may have")), (
+        f"F25: Lost reply status must clearly report uncertain outcome: {msg_lost!r}"
+    )
+
+
+def test_save_admission_f23_f26_ui_compact_article_stale_click_and_valid_controls(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F23/F25/F26 UI controls: Real stale compact click returns 409 ROW_STALE; valid Tag/Export & isolation pass."""
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import _edit_cell_and_enter, _sorted_words
+    from tests.e2e.test_e2e_08_export_and_toolbar_outcomes import _seed_beim_session_for_f9
+
+    # 1. Real stale click after name reuse (bei -> neben, der -> bei) returns 409 ROW_STALE & reverts checkbox
+    zid_stale = "20261228164306"
+    _seed_beim_session_for_f9(e2e_world, zid_stale)
+    e2e_page.goto(e2e_world.dict_url(zid_stale, theme="compact"), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+    bei_cb = e2e_page.locator('[data-testid="kw-dict-row"]').filter(
+        has=e2e_page.locator(".col-lemma", has_text="bei")
+    ).first.get_by_test_id("kw-dict-tag-checkbox")
+
+    page_desk = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_desk, zid_stale, wait_sse=True)
+        page_desk.get_by_test_id("kw-tab-chip-2").click()
+        for idx, val in ((0, "neben"), (1, "bei")):
+            _edit_cell_and_enter(page_desk, "kw-cell-lemma", val, row_index=idx)
+            assert page_desk.evaluate("window.onSaveClick(false)") is True
+
+        with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url) as stale_reply:
+            bei_cb.click()
+        assert stale_reply.value.status == 409
+        sent = stale_reply.value.request.post_data_json or {}
+        assert isinstance(sent.get("fingerprint"), str) and sent["fingerprint"]
+        expect(bei_cb).not_to_be_checked()
+        expect(e2e_page.get_by_test_id("kw-dict-status")).to_contain_text("409 ROW_STALE")
+        assert [w["selected"] for w in _sorted_words(e2e_world, zid_stale)] == [0, 0, 0, 0]
+    finally:
+        page_desk.close()
+
+    # 2. Valid Tag + Valid Export control + per-root isolation across sibling standalone articles
+    zid_ok = e2e_world.seed_two_sentence_session("20261228164307")
+    zid_iso = e2e_world.seed_two_sentence_session("20261228164308")
+    e2e_page.goto(e2e_world.dict_url(zid_ok, theme="compact"), wait_until="domcontentloaded")
+    expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+    page_iso = e2e_page.context.new_page()
+    try:
+        page_iso.goto(e2e_world.dict_url(zid_iso, theme="compact"), wait_until="domcontentloaded")
+        expect(page_iso.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
+
+        cb_ok = e2e_page.get_by_test_id("kw-dict-tag-checkbox").first
+        with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url and r.status == 200):
+            cb_ok.click()
+        expect(cb_ok).to_be_checked()
+        assert cb_ok.evaluate("el => Boolean(el._kwAckChecked)") is True
+        expect(e2e_page.get_by_test_id("kw-dict-status")).to_contain_text("Saved")
+
+        with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-dict-export-btn").click()
+        expect(e2e_page.get_by_test_id("kw-dict-status")).to_contain_text("Exported 1 card")
+        assert len(list(e2e_world.favorites_dir.rglob(f"{zid_ok}*.tsv"))) == 1
+
+        # Sibling standalone article stays isolated
+        expect(page_iso.get_by_test_id("kw-dict-tag-checkbox").first).not_to_be_checked()
+        assert not any(w["selected"] for w in e2e_world.get_words(zid_iso))
+        assert list(e2e_world.favorites_dir.rglob(f"{zid_iso}*.tsv")) == []
+    finally:
+        page_iso.close()
