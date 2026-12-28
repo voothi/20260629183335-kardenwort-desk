@@ -14640,3 +14640,155 @@ def test_save_admission_f9_tsv_null_value_returns_invalid_payload(tmp_path: Path
         desk.core_edit_save(tsv_file, [delta], cfg, paths, language="de", fingerprint=fp_before)
     assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD
     assert tsv_file.read_bytes() == raw_before
+
+
+def _save_admission_seed_beim_tsv(root: Path, zid: str = "20261228101310"):
+    cfg_path, cfg, paths, results_dir = _step724_p3_make_owned_tsv_env(root / "work")
+    tsv_file = results_dir / f"{zid}-beim.de.tsv"
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected",
+    ]
+    rows = [
+        ["0", "1", "Beim Haus.", "Beim", "bei", "u", "1"],
+        ["0", "1", "Beim Haus.", "Beim", "der", "etot", "0"],
+        ["0", "2", "Der Baum.", "Baum", "Baum", "derevo", "0"],
+    ]
+    desk.save_tsv_rows_safely(tsv_file, [], headers, rows)
+    return cfg_path, cfg, paths, tsv_file, zid
+
+
+def test_save_admission_f13_tsv_rename_chain_both_orders_and_stale_fingerprint(tmp_path: Path) -> None:
+    """F10/F13 TSV: Both rename-chain orders preserve row identity/fields; stale fingerprint and word_id fail closed."""
+    # 1. Acyclic chain in both submission orders produces identical rows, translations, selections, and fingerprint
+    order_outputs: list[list[list[str]]] = []
+    for idx, reverse_input in enumerate((False, True)):
+        sub = tmp_path / f"tsv_chain_{idx}"
+        _cfg_path, cfg, paths, tsv_file, _zid = _save_admission_seed_beim_tsv(sub, f"2026122810131{idx}")
+        _, _, _, _, fp0, _, _ = _step724_p3_independent_read(tsv_file)
+        d_bei = {
+            "row_id": 0, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordSource", "value": "der",
+        }
+        d_der = {
+            "row_id": 1, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "der", "column": "WordSource", "value": "das",
+        }
+        batch = [d_der, d_bei] if reverse_input else [d_bei, d_der]
+        res = desk.core_edit_save(tsv_file, batch, cfg, paths, language="de", fingerprint=fp0)
+        _, _, _, rows_after, fp_after, _, _ = _step724_p3_independent_read(tsv_file)
+        assert res["fingerprint"] == fp_after
+        assert [r[4:7] for r in rows_after] == [
+            ["der", "u", "1"],
+            ["das", "etot", "0"],
+            ["Baum", "derevo", "0"],
+        ]
+        order_outputs.append(rows_after)
+    assert order_outputs[0] == order_outputs[1]
+
+    # 2. Two-way swap [bei -> der, der -> bei]: atomic swap OR structured INVALID_PAYLOAD (never server error)
+    sub_swap = tmp_path / "tsv_swap"
+    _cfg_s, cfg_s, paths_s, tsv_swap, _zid_s = _save_admission_seed_beim_tsv(sub_swap, "20261228101312")
+    raw_s0, _, _, _, fp_s0, _, _ = _step724_p3_independent_read(tsv_swap)
+    try:
+        res_s = desk.core_edit_save(
+            tsv_swap,
+            [
+                {
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "bei", "column": "WordSource", "value": "der",
+                },
+                {
+                    "row_id": 1, "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "der", "column": "WordSource", "value": "bei",
+                },
+            ],
+            cfg_s,
+            paths_s,
+            language="de",
+            fingerprint=fp_s0,
+        )
+    except StructuredError as swap_err:
+        assert swap_err.error_code == ErrorCode.INVALID_PAYLOAD
+        assert tsv_swap.read_bytes() == raw_s0
+    else:
+        _, _, _, rows_s, fp_s1, _, _ = _step724_p3_independent_read(tsv_swap)
+        assert res_s["fingerprint"] == fp_s1
+        assert [r[4:7] for r in rows_s[:2]] == [["der", "u", "1"], ["bei", "etot", "0"]]
+
+    # 3. Real final collision rejects with INVALID_PAYLOAD and unchanged bytes
+    sub_col = tmp_path / "tsv_collision"
+    _cfg_c, cfg_c, paths_c, tsv_col, _zid_c = _save_admission_seed_beim_tsv(sub_col, "20261228101313")
+    raw_c0, _, _, _, fp_c0, _, _ = _step724_p3_independent_read(tsv_col)
+    with pytest.raises(StructuredError) as col_err:
+        desk.core_edit_save(
+            tsv_col,
+            [
+                {
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "bei", "column": "WordSource", "value": "same",
+                },
+                {
+                    "row_id": 1, "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "der", "column": "WordSource", "value": "same",
+                },
+            ],
+            cfg_c,
+            paths_c,
+            language="de",
+            fingerprint=fp_c0,
+        )
+    assert col_err.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert tsv_col.read_bytes() == raw_c0
+
+    # 4. Stale fingerprint after source name reuse rejects with ROW_STALE and unchanged bytes; word_id rejected
+    sub_stale = tmp_path / "tsv_stale"
+    _cfg_st, cfg_st, paths_st, tsv_stale, _zid_st = _save_admission_seed_beim_tsv(sub_stale, "20261228101314")
+    _, _, _, _, fp_initial, _, _ = _step724_p3_independent_read(tsv_stale)
+    desk.core_edit_save(
+        tsv_stale,
+        [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "bei", "column": "WordSource", "value": "neben",
+            },
+            {
+                "row_id": 1, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "der", "column": "WordSource", "value": "bei",
+            },
+        ],
+        cfg_st,
+        paths_st,
+        language="de",
+        fingerprint=fp_initial,
+    )
+    raw_after_reuse, _, _, _, fp_current, _, _ = _step724_p3_independent_read(tsv_stale)
+    with pytest.raises(StructuredError) as stale_err:
+        desk.core_edit_save(
+            tsv_stale,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "bei", "column": "WordDestination", "value": "stale-overwrite",
+            }],
+            cfg_st,
+            paths_st,
+            language="de",
+            fingerprint=fp_initial,
+        )
+    assert stale_err.value.error_code == ErrorCode.ROW_STALE
+    assert tsv_stale.read_bytes() == raw_after_reuse
+
+    with pytest.raises(StructuredError) as wid_err:
+        desk.core_edit_save(
+            tsv_stale,
+            [{
+                "row_id": 0, "word_id": 1, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "neben", "column": "WordDestination", "value": "bad-wid",
+            }],
+            cfg_st,
+            paths_st,
+            language="de",
+            fingerprint=fp_current,
+        )
+    assert wid_err.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert tsv_stale.read_bytes() == raw_after_reuse

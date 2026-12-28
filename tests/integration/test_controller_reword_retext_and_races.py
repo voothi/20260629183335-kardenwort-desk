@@ -4748,3 +4748,395 @@ def test_save_admission_f8_f9_http_duplicate_and_non_string_rejected(tmp_path: P
                 assert _step724_http_cold_state(db_path, owner) == (words_before, ov_before, rcpts_before)
         finally:
             events.EventDispatcher.get_instance().unregister(owner, ch)
+
+
+def test_save_admission_f10_http_stale_word_id_and_undo_restore_collision(tmp_path: Path) -> None:
+    """F10 HTTP: Stale word_id fails closed with zero SSE/receipts; Undo-restore sibling collision returns HTTP 409."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        beim_rows = [
+            ["0", "Beim", "bei", "u", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["0", "Beim", "der", "etot", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["0", "Baum", "Baum", "derevo", "2", "Der Baum.", "Derevo.", "", "", "0"],
+        ]
+
+        # Part A: Stale word_id on Edit, identified Delete, Child Select, and Overview Select after name reuse
+        owner_a = "20261228102010"
+        _step724_http_seed_session(env, owner_a, beim_rows)
+        assert env.adapter.update_word_selection(
+            owner_a, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        )
+        words_a0, _, _ = _step724_http_cold_state(db_path, owner_a)
+        id_bei, id_der = words_a0[0]["id"], words_a0[1]["id"]
+        ch_a = events.EventDispatcher.get_instance().register(owner_a)
+        try:
+            st_r1, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "WordSource", "value": "neben",
+                    }],
+                },
+            )
+            st_r2, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "deltas": [{
+                        "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "der", "column": "WordSource", "value": "bei",
+                    }],
+                },
+            )
+            assert st_r1 == 200 and st_r2 == 200
+            _drain(ch_a)
+            snap_a = _step724_http_cold_state(db_path, owner_a)
+            now_ts = int(time.time())
+            stale_requests = [
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "WordDestination", "value": "stale-edit",
+                    }],
+                },
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'2' * 32}",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "_delete", "value": True,
+                    }],
+                },
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "DeskSelected", "value": "1",
+                    }],
+                },
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_bei, "sentence_idx": 0, "target_sentence_idx": 1,
+                        "token_order": 0, "overview": True, "target_lemma": "bei",
+                        "column": "DeskSelected", "value": "",
+                    }],
+                },
+            ]
+            for req in stale_requests:
+                st_s, pay_s = _post_json(env.port, "/session/save", req)
+                assert st_s in (400, 409), (req, st_s, pay_s)
+                assert _drain(ch_a) == []
+                assert _step724_http_cold_state(db_path, owner_a) == snap_a
+
+            # Fresh correctly targeted control updates ONLY word 2 (id_der)
+            st_ok, pay_ok = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_a, "language": "de",
+                    "deltas": [{
+                        "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "WordDestination", "value": "fresh-ok",
+                    }],
+                },
+            )
+            assert st_ok == 200, (st_ok, pay_ok)
+            assert len(_drain(ch_a)) == 1
+            words_a_end, _, _ = _step724_http_cold_state(db_path, owner_a)
+            assert [(w["id"], w["lemma"], w["word_destination"]) for w in words_a_end[:2]] == [
+                (id_bei, "neben", "u"),
+                (id_der, "bei", "fresh-ok"),
+            ]
+        finally:
+            events.EventDispatcher.get_instance().unregister(owner_a, ch_a)
+
+        # Part B: Undo-restore sibling collision returns HTTP 409 ROW_STALE (both restore_receipt and inline restore)
+        owner_b = "20261228102011"
+        _step724_http_seed_session(env, owner_b, beim_rows)
+        assert env.adapter.update_word_selection(
+            owner_b, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+        )
+        words_b0, _, _ = _step724_http_cold_state(db_path, owner_b)
+        b_id_bei, b_id_der = words_b0[0]["id"], words_b0[1]["id"]
+        ch_b = events.EventDispatcher.get_instance().register(owner_b)
+        try:
+            now_ts = int(time.time())
+            req_del = f"{now_ts:010d}-{'3' * 32}"
+            st_del, pay_del = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_b, "language": "de", "save_request_id": req_del,
+                    "deltas": [{
+                        "row_id": 0, "word_id": b_id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "_delete", "value": True,
+                    }],
+                },
+            )
+            assert st_del == 200, (st_del, pay_del)
+            inline_restore = pay_del["data"]["deleted_rows"][0]["restore"]
+
+            st_ren, pay_ren = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_b, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": b_id_der, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "der", "column": "WordSource", "value": "bei",
+                    }],
+                },
+            )
+            assert st_ren == 200, (st_ren, pay_ren)
+            _drain(ch_b)
+            before_undo = _step724_http_cold_state(db_path, owner_b)
+            assert [(w["id"], w["lemma"]) for w in before_undo[0]] == [(b_id_der, "bei"), (words_b0[2]["id"], "Baum")]
+            assert before_undo[1] == [(1, 0)]
+
+            # 1) Receipt-backed Undo restore colliding with reassigned sibling -> HTTP 409 ROW_STALE
+            st_u1, pay_u1 = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_b, "language": "de",
+                    "save_request_id": f"{now_ts:010d}-{'4' * 32}",
+                    "deltas": [{
+                        "row_id": 0, "word_id": b_id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "_delete", "value": False,
+                        "restore_receipt": req_del,
+                    }],
+                },
+            )
+            assert st_u1 == 409 and pay_u1.get("error_code") == "ROW_STALE", (st_u1, pay_u1)
+            assert _drain(ch_b) == []
+            assert _step724_http_cold_state(db_path, owner_b) == before_undo
+
+            # 2) Inline-restore Undo colliding with reassigned sibling -> HTTP 409 ROW_STALE (never 500)
+            st_u2, pay_u2 = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner_b, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": b_id_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "_delete", "value": False,
+                        "restore": inline_restore,
+                    }],
+                },
+            )
+            assert st_u2 == 409 and pay_u2.get("error_code") == "ROW_STALE", (st_u2, pay_u2)
+            assert _drain(ch_b) == []
+            assert _step724_http_cold_state(db_path, owner_b) == before_undo
+        finally:
+            events.EventDispatcher.get_instance().unregister(owner_b, ch_b)
+
+
+def test_save_admission_f14_http_same_view_write_ordering(tmp_path: Path) -> None:
+    """F14 HTTP: Superseded lower client_save_seq from same client_id cannot overwrite newer committed value."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner1 = "20261228102014"
+        owner2 = "20261228102015"
+        rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "0"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner1, rows)
+        _step724_http_seed_session(env, owner2, rows)
+        ch1 = events.EventDispatcher.get_instance().register(owner1)
+        try:
+            # 1. Inverted delivery: seq=2 (newer close/edit) arrives before seq=1 (older manual Save)
+            st_new, pay_new = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "client_id": "view-alpha", "client_save_seq": 2,
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "newest-draft",
+                    }],
+                },
+            )
+            assert st_new == 200, (st_new, pay_new)
+            assert len(_drain(ch1)) == 1
+            assert _step724_http_cold_state(db_path, owner1)[0][0]["word_destination"] == "newest-draft"
+
+            st_old, pay_old = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "client_id": "view-alpha", "client_save_seq": 1,
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "original-draft",
+                    }],
+                },
+            )
+            assert st_old == 409 and pay_old.get("error_code") == "ROW_STALE", (st_old, pay_old)
+            assert _drain(ch1) == []
+            assert _step724_http_cold_state(db_path, owner1)[0][0]["word_destination"] == "newest-draft"
+
+            # 2. Forward order on same client (seq=3 -> seq=4) advances normally
+            st_3, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "client_id": "view-alpha", "client_save_seq": 3,
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "step-3",
+                    }],
+                },
+            )
+            st_4, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "client_id": "view-alpha", "client_save_seq": 4,
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "step-4",
+                    }],
+                },
+            )
+            assert st_3 == 200 and st_4 == 200
+            assert _step724_http_cold_state(db_path, owner1)[0][0]["word_destination"] == "step-4"
+
+            # 3. Independent session control: same client_id starting at seq=1 on owner2 is unaffected
+            st_o2, pay_o2 = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner2, "language": "de",
+                    "client_id": "view-alpha", "client_save_seq": 1,
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "other-session-ok",
+                    }],
+                },
+            )
+            assert st_o2 == 200, (st_o2, pay_o2)
+            assert _step724_http_cold_state(db_path, owner2)[0][0]["word_destination"] == "other-session-ok"
+        finally:
+            events.EventDispatcher.get_instance().unregister(owner1, ch1)
+
+
+def test_save_admission_f16_http_concurrent_same_field_conflict_and_controls(tmp_path: Path) -> None:
+    """F16 HTTP (owner-locked): Stale same-field write returns 409 ROW_STALE; independent fields/sessions succeed."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner1 = "20261228102016"
+        owner2 = "20261228102017"
+        rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "0"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner1, rows)
+        _step724_http_seed_session(env, owner2, rows)
+        w1 = _step724_http_cold_state(db_path, owner1)[0]
+        id_haus, id_baum = w1[0]["id"], w1[1]["id"]
+        ch1 = events.EventDispatcher.get_instance().register(owner1)
+        try:
+            # View A commits written-A from shared baseline 'dom'
+            st_a, pay_a = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "Haus", "column": "WordDestination",
+                        "value": "written-A", "expected_value": "dom",
+                    }],
+                },
+            )
+            assert st_a == 200, (st_a, pay_a)
+            _drain(ch1)
+
+            # View B submits stale divergent draft-B expecting old baseline 'dom' -> 409 ROW_STALE
+            st_b, pay_b = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "Haus", "column": "WordDestination",
+                        "value": "draft-B", "expected_value": "dom",
+                    }],
+                },
+            )
+            assert st_b == 409 and pay_b.get("error_code") == "ROW_STALE", (st_b, pay_b)
+            assert _drain(ch1) == []
+            assert _step724_http_cold_state(db_path, owner1)[0][0]["word_destination"] == "written-A"
+
+            # View B stale Undo (expecting 'draft-B', writing 'dom') -> also 409 ROW_STALE
+            st_bu, pay_bu = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "Haus", "column": "WordDestination",
+                        "value": "dom", "expected_value": "draft-B",
+                    }],
+                },
+            )
+            assert st_bu == 409 and pay_bu.get("error_code") == "ROW_STALE", (st_bu, pay_bu)
+            assert _drain(ch1) == []
+            assert _step724_http_cold_state(db_path, owner1)[0][0]["word_destination"] == "written-A"
+
+            # Positive control 1: Independent field on same word (WordSource) and on sibling word (Baum) succeed
+            st_ind, pay_ind = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner1, "language": "de",
+                    "deltas": [
+                        {
+                            "row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                            "target_lemma": "Haus", "column": "WordSource",
+                            "value": "Heim", "expected_value": "Haus",
+                        },
+                        {
+                            "row_id": 1, "word_id": id_baum, "sentence_idx": 2, "token_order": 0,
+                            "target_lemma": "Baum", "column": "WordDestination",
+                            "value": "tree-B", "expected_value": "derevo",
+                        },
+                    ],
+                },
+            )
+            assert st_ind == 200, (st_ind, pay_ind)
+            after_ind = _step724_http_cold_state(db_path, owner1)[0]
+            assert [(w["lemma"], w["word_destination"]) for w in after_ind] == [
+                ("Heim", "written-A"),
+                ("Baum", "tree-B"),
+            ]
+
+            # Positive control 2: Independent session succeeds without cross-session interference
+            st_s2, pay_s2 = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner2, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "other-dom", "expected_value": "dom",
+                    }],
+                },
+            )
+            assert st_s2 == 200, (st_s2, pay_s2)
+            assert _step724_http_cold_state(db_path, owner2)[0][0]["word_destination"] == "other-dom"
+        finally:
+            events.EventDispatcher.get_instance().unregister(owner1, ch1)

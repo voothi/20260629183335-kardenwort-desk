@@ -1565,3 +1565,328 @@ def test_save_admission_f7_ui_plain_and_space_controls(
         assert req2_deltas and req2_deltas[0].get("target_lemma") == "Heim"
         expect(save_btn).to_be_disabled()
         assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Villa", "Baum"]
+
+
+def test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F11 UI: Unsaved rename keeps original Haus target across tab remount for translation and second rename."""
+    # Control (no tab remount): rename Haus -> Heim then edit translation saves cleanly
+    zid_ctrl = e2e_world.seed_two_sentence_session("20261228060430")
+    e2e_world.open_desk(e2e_page, zid_ctrl, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "typed-direct")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_ctrl:
+        save_btn.click()
+    assert r_ctrl.value.status == 200
+    assert [(w["lemma"], w["word_destination"]) for w in _sorted_words(e2e_world, zid_ctrl)] == [
+        ("Heim", "typed-direct"),
+        ("Baum", "дерево"),
+    ]
+
+    # Case A: Unsaved Haus -> Heim, switch tab away and back, edit translation -> MUST still target Haus (HTTP 200)
+    zid_a = e2e_world.seed_two_sentence_session("20261228060431")
+    e2e_world.open_desk(e2e_page, zid_a, wait_sse=True)
+    id_haus_a = _sorted_words(e2e_world, zid_a)[0]["id"]
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "typed-remount")
+
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_a:
+        save_btn.click()
+    req_a_deltas = (r_a.value.request.post_data_json or {}).get("deltas") or []
+    assert r_a.value.status == 200, (r_a.value.status, req_a_deltas)
+    assert len(req_a_deltas) == 2, req_a_deltas
+    assert all(d.get("target_lemma") == "Haus" for d in req_a_deltas), req_a_deltas
+    assert all(d.get("word_id") == id_haus_a for d in req_a_deltas), req_a_deltas
+    expect(save_btn).to_be_disabled()
+    words_a = _sorted_words(e2e_world, zid_a)
+    assert [(w["id"], w["lemma"], w["word_destination"]) for w in words_a] == [
+        (id_haus_a, "Heim", "typed-remount"),
+        (words_a[1]["id"], "Baum", "дерево"),
+    ]
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("typed-remount")
+
+    # Case B: Unsaved Haus -> Heim, remount, rename again to Villa -> single coalesced delta targeting Haus
+    zid_b = e2e_world.seed_two_sentence_session("20261228060432")
+    e2e_world.open_desk(e2e_page, zid_b, wait_sse=True)
+    id_haus_b = _sorted_words(e2e_world, zid_b)[0]["id"]
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_b:
+        save_btn.click()
+    req_b_deltas = (r_b.value.request.post_data_json or {}).get("deltas") or []
+    assert r_b.value.status == 200, (r_b.value.status, req_b_deltas)
+    assert len(req_b_deltas) == 1, req_b_deltas
+    assert req_b_deltas[0].get("target_lemma") == "Haus" and req_b_deltas[0]["value"] == "Villa"
+    assert req_b_deltas[0].get("word_id") == id_haus_b
+    expect(save_btn).to_be_disabled()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_b)] == ["Villa", "Baum"]
+
+    # Reverse operations: Undo Villa -> Heim -> Haus and Save
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Haus")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_b)] == ["Haus", "Baum"]
+
+
+def test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F12 UI: Unsaved der -> das and bei -> der keep distinct drafts after remount and write row 0 to word 1."""
+    zid = "20261228060433"
+    _seed_beim_save_admission(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    w0 = _sorted_words(e2e_world, zid)
+    id_bei, id_der, id_baum = w0[0]["id"], w0[1]["id"], w0[2]["id"]
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "das", row_index=1)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    assert e2e_page.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["der", "das"]
+
+    # Switch away and return: drafts MUST remain ['der', 'das'] in original row order (never ['das', 'das'])
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    assert e2e_page.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["der", "das"]
+    assert e2e_page.get_by_test_id("kw-cell-translation").all_inner_texts() == ["у", "этот"]
+
+    # Editing first row's translation MUST target word 1 (id_bei), NEVER word 2 (id_der)
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "edited-first", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as reply:
+        save_btn.click()
+    assert reply.value.status == 200, (reply.value.status, reply.value.request.post_data_json)
+    expect(save_btn).to_be_disabled()
+    assert e2e_page.evaluate("() => window.isDirty()") is False
+
+    after = _sorted_words(e2e_world, zid)
+    assert [(w["id"], w["lemma"], w["word_destination"]) for w in after] == [
+        (id_bei, "der", "edited-first"),
+        (id_der, "das", "этот"),
+        (id_baum, "Baum", "дерево"),
+    ]
+    e2e_world.reload_desk(e2e_page)
+    assert e2e_page.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["der", "das"]
+    assert e2e_page.get_by_test_id("kw-cell-translation").all_inner_texts() == ["edited-first", "этот"]
+
+
+def test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F13 UI: Acyclic rename chain succeeds in both edit orders preserving IDs/Overview; swap never returns 500."""
+    # Case A: Order 1 (bei -> der FIRST, then der -> das) MUST succeed with HTTP 200 (not 500)
+    zid_a = "20261228060434"
+    _seed_beim_save_admission(e2e_world, zid_a)
+    assert e2e_world.adapter.update_word_selection(zid_a, 1, 0, True, target_lemma="bei") is True
+    assert e2e_world.adapter.update_word_selection(
+        zid_a, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+    ) is True
+    e2e_world.open_desk(e2e_page, zid_a, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    wa0 = _sorted_words(e2e_world, zid_a)
+    id_bei, id_der, id_baum = wa0[0]["id"], wa0[1]["id"], wa0[2]["id"]
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "das", row_index=1)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_a:
+        save_btn.click()
+    assert r_a.value.status == 200, (r_a.value.status, r_a.value.json())
+    expect(save_btn).to_be_disabled()
+    wa1 = _sorted_words(e2e_world, zid_a)
+    assert [(w["id"], w["lemma"], w["word_destination"], w["selected"]) for w in wa1] == [
+        (id_bei, "der", "у", 1),
+        (id_der, "das", "этот", 0),
+        (id_baum, "Baum", "дерево", 0),
+    ]
+    assert e2e_world.adapter.get_overview_selection_entries(zid_a) == [(1, 0, "der")]
+
+    # Undo both renames and Save -> reverts cleanly to original bei/der
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_a_undo:
+        save_btn.click()
+    assert r_a_undo.value.status == 200
+    assert [(w["id"], w["lemma"]) for w in _sorted_words(e2e_world, zid_a)[:2]] == [
+        (id_bei, "bei"),
+        (id_der, "der"),
+    ]
+    assert e2e_world.adapter.get_overview_selection_entries(zid_a) == [(1, 0, "bei")]
+
+    # Case B: Order 2 control (der -> das FIRST, then bei -> der, Save + remount + edit)
+    zid_b = "20261228060435"
+    _seed_beim_save_admission(e2e_world, zid_b)
+    e2e_world.open_desk(e2e_page, zid_b, wait_sse=True)
+    wb0 = _sorted_words(e2e_world, zid_b)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "das", row_index=1)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_b:
+        save_btn.click()
+    assert r_b.value.status == 200
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "edited-first", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    wb1 = _sorted_words(e2e_world, zid_b)
+    assert [(w["id"], w["lemma"], w["word_destination"]) for w in wb1[:2]] == [
+        (wb0[0]["id"], "der", "edited-first"),
+        (wb0[1]["id"], "das", "этот"),
+    ]
+
+    # Case C: Two-way swap [bei -> der, der -> bei] MUST NEVER return HTTP 500
+    zid_c = "20261228060436"
+    _seed_beim_save_admission(e2e_world, zid_c)
+    e2e_world.open_desk(e2e_page, zid_c, wait_sse=True)
+    wc0 = _sorted_words(e2e_world, zid_c)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "bei", row_index=1)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r_c:
+        save_btn.click()
+    _wait_save_idle(e2e_page)
+    assert r_c.value.status < 500, f"Swap returned unexpected server error {r_c.value.status}: {r_c.value.text()}"
+    wc1 = _sorted_words(e2e_world, zid_c)
+    if r_c.value.status == 200:
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in wc1[:2]] == [
+            (wc0[0]["id"], "der", "у"),
+            (wc0[1]["id"], "bei", "этот"),
+        ]
+    else:
+        assert r_c.value.status in (400, 409)
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in wc1[:2]] == [
+            (wc0[0]["id"], "bei", "у"),
+            (wc0[1]["id"], "der", "этот"),
+        ]
+
+
+def test_save_admission_f14_ui_navigation_and_visibility_write_ordering(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F14 UI: Both navigation/pagehide delivery orders keep newest draft; repeated hidden events do not duplicate."""
+    # Sub-case 1: Real navigation (about:blank), inverted arrival [close newest first, manual older second]
+    zid_inv = e2e_world.seed_two_sentence_session("20261228060437")
+    e2e_world.open_desk(e2e_page, zid_inv, wait_sse=True)
+    e2e_page.evaluate("() => { window.__CONFIG__.auto_save_on_close = true; }")
+
+    held_inv: list = []
+    e2e_page.route("**/session/save", lambda route: held_inv.append(route))
+    e2e_page.on("dialog", lambda dialog: dialog.accept())
+    try:
+        _edit_cell_and_enter(e2e_page, "kw-cell-translation", "original-draft")
+        e2e_page.evaluate("() => { window.__f14Wait = window.onSaveClick(false); }")
+        _wait_for_held_route(e2e_page, held_inv, 1)
+        _edit_cell_and_enter(e2e_page, "kw-cell-translation", "newest-draft")
+        e2e_page.goto("about:blank", wait_until="commit")
+        _wait_for_held_route(e2e_page, held_inv, 2)
+
+        # Deliver newer close request FIRST, then older manual request SECOND
+        from playwright.sync_api import Error as PlaywrightError
+
+        fulfill_errors: list[str] = []
+        resp_close = held_inv[1].fetch()
+        assert resp_close.status == 200
+        try:
+            held_inv[1].fulfill(response=resp_close)
+        except PlaywrightError as exc:
+            fulfill_errors.append(f"close:{exc}")
+        resp_manual = held_inv[0].fetch()
+        try:
+            held_inv[0].fulfill(response=resp_manual)
+        except PlaywrightError as exc:
+            fulfill_errors.append(f"manual:{exc}")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert _sorted_words(e2e_world, zid_inv)[0]["word_destination"] == "newest-draft"
+    e2e_world.open_desk(e2e_page, zid_inv, wait_sse=True)
+    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("newest-draft")
+
+    # Sub-case 2: Forward delivery order [manual older first, pagehide close newer second] keeps newest-draft
+    zid_fwd = e2e_world.seed_two_sentence_session("20261228060438")
+    e2e_world.open_desk(e2e_page, zid_fwd, wait_sse=True)
+    e2e_page.evaluate("() => { window.__CONFIG__.auto_save_on_close = true; }")
+
+    held_fwd: list = []
+    e2e_page.route("**/session/save", lambda route: held_fwd.append(route))
+    try:
+        _edit_cell_and_enter(e2e_page, "kw-cell-translation", "original-draft")
+        e2e_page.evaluate("() => { window.__f14WaitFwd = window.onSaveClick(false); }")
+        _wait_for_held_route(e2e_page, held_fwd, 1)
+        _edit_cell_and_enter(e2e_page, "kw-cell-translation", "newest-draft")
+        e2e_page.evaluate("() => window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: false}))")
+        _wait_for_held_route(e2e_page, held_fwd, 2)
+
+        resp_0 = held_fwd[0].fetch()
+        assert resp_0.status == 200
+        held_fwd[0].fulfill(response=resp_0)
+        resp_1 = held_fwd[1].fetch()
+        assert resp_1.status == 200
+        held_fwd[1].fulfill(response=resp_1)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert _sorted_words(e2e_world, zid_fwd)[0]["word_destination"] == "newest-draft"
+    e2e_world.open_desk(e2e_page, zid_fwd, wait_sse=True)
+    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("newest-draft")
+
+    # Sub-case 3: Repeated hidden visibilitychange emits one close save; aborted close never acknowledges; pageshow OK
+    zid_vis = e2e_world.seed_two_sentence_session("20261228060439")
+    e2e_world.open_desk(e2e_page, zid_vis, wait_sse=True)
+    e2e_page.evaluate("() => { window.__CONFIG__.auto_save_on_close = true; }")
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "vis-draft")
+
+    aborted_reqs: list[dict] = []
+
+    def _abort_close(route):
+        aborted_reqs.append(route.request.post_data_json or {})
+        route.abort("failed")
+
+    e2e_page.route("**/session/save", _abort_close)
+    try:
+        e2e_page.evaluate(
+            """() => {
+                const orig = Object.getOwnPropertyDescriptor(Document.prototype, 'visibilityState')
+                    || Object.getOwnPropertyDescriptor(document, 'visibilityState');
+                window.__f14OrigVis = orig;
+                Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' });
+                document.dispatchEvent(new Event('visibilitychange'));
+                document.dispatchEvent(new Event('visibilitychange'));
+            }"""
+        )
+        _wait_for_held_route(e2e_page, aborted_reqs, 1)
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+        assert len(aborted_reqs) == 1, f"Duplicate close saves dispatched on repeated hidden events: {aborted_reqs}"
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        assert _sorted_words(e2e_world, zid_vis)[0]["word_destination"] == "дом"
+    finally:
+        e2e_page.unroute("**/session/save")
+        e2e_page.evaluate(
+            """() => {
+                if (window.__f14OrigVis) Object.defineProperty(document, 'visibilityState', window.__f14OrigVis);
+                else delete document.visibilityState;
+                document.dispatchEvent(new Event('visibilitychange'));
+                window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+            }"""
+        )
+
+    # After visibility/pageshow restore, deliberate Save persists vis-draft cleanly
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    expect(save_btn).to_be_enabled()
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert _sorted_words(e2e_world, zid_vis)[0]["word_destination"] == "vis-draft"

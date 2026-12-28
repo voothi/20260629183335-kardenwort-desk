@@ -8354,3 +8354,318 @@ def test_save_admission_f9_sqlite_non_string_text_types_rejected(tmp_path: Path)
             desk.core_edit_save(zid, batch, cfg, paths, language="de")
         assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (col, bad_val, exc_info.value.error_code)
         assert _step724_cold_full_words(db_path, zid) == before_words
+
+
+def _save_admission_seed_beim_sqlite(tmp_path: Path, zid: str = "20261228101001"):
+    cfg, paths, adapter, db_path = _step722_make_sqlite_env(tmp_path)
+    adapter.save_session(
+        session_zid=zid,
+        slug=f"beim-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nDer Baum.",
+        sentences=[
+            {
+                "session_zid": zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+            },
+            {
+                "session_zid": zid, "sentence_index": 2,
+                "sentence_source": "Der Baum.", "sentence_destination": "Derevo.",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "word_destination": "u", "selected": 1,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "word_destination": "etot", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "word_destination": "derevo", "selected": 0,
+            },
+        ],
+    )
+    return cfg, paths, adapter, db_path, zid
+
+
+def test_save_admission_f10_sqlite_word_id_contradiction_and_undo_restore_collision(tmp_path: Path) -> None:
+    """F10 SQLite: Stale word_id fails closed on name reuse; Undo-restore colliding with reassigned sibling is 409."""
+    # Part A: Stale word_id contradiction on Edit, Delete, Child Selection, and Overview Selection
+    sub_a = tmp_path / "f10_id"
+    sub_a.mkdir()
+    cfg_a, paths_a, adapter_a, db_a, zid_a = _save_admission_seed_beim_sqlite(sub_a, "20261228101010")
+    assert adapter_a.update_word_selection(zid_a, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der")
+    words_0 = _step724_cold_full_words(db_a, zid_a)
+    id_bei, id_der = words_0[0]["id"], words_0[1]["id"]
+
+    # Window A renames bei (word 1) -> neben, then der (word 2) -> bei
+    desk.core_edit_save(
+        zid_a,
+        [{
+            "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordSource", "value": "neben",
+        }],
+        cfg_a,
+        paths_a,
+        language="de",
+    )
+    desk.core_edit_save(
+        zid_a,
+        [{
+            "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "der", "column": "WordSource", "value": "bei",
+        }],
+        cfg_a,
+        paths_a,
+        language="de",
+    )
+    snapshot_words = _step724_cold_full_words(db_a, zid_a)
+    snapshot_ov = _step724_cold_overview_entries(db_a, zid_a)
+    assert [(w["id"], w["lemma"]) for w in snapshot_words[:2]] == [(id_bei, "neben"), (id_der, "bei")]
+    assert snapshot_ov == [(1, 0, "bei")]
+
+    stale_deltas = [
+        {
+            "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordDestination", "value": "wrong-edit",
+        },
+        {
+            "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "_delete", "value": True,
+        },
+        {
+            "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "DeskSelected", "value": "",
+        },
+        {
+            "row_id": 0, "word_id": id_bei, "sentence_idx": 0, "target_sentence_idx": 1,
+            "token_order": 0, "overview": True, "target_lemma": "bei",
+            "column": "DeskSelected", "value": "",
+        },
+    ]
+    for stale_delta in stale_deltas:
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(zid_a, [stale_delta], cfg_a, paths_a, language="de")
+        assert exc_info.value.error_code in (ErrorCode.ROW_STALE, ErrorCode.INVALID_PAYLOAD), (
+            stale_delta, exc_info.value.error_code
+        )
+        assert _step724_cold_full_words(db_a, zid_a) == snapshot_words
+        assert _step724_cold_overview_entries(db_a, zid_a) == snapshot_ov
+
+    # Fresh correctly targeted control mutates ONLY word 2 (id_der, now 'bei')
+    desk.core_edit_save(
+        zid_a,
+        [{
+            "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordDestination", "value": "fresh-etot",
+        }],
+        cfg_a,
+        paths_a,
+        language="de",
+    )
+    after_ctrl = _step724_cold_full_words(db_a, zid_a)
+    assert [(w["id"], w["lemma"], w["word_destination"]) for w in after_ctrl[:2]] == [
+        (id_bei, "neben", "u"),
+        (id_der, "bei", "fresh-etot"),
+    ]
+
+    # Part B: Undo-restore of deleted bei after sibling der was renamed to bei MUST raise ROW_STALE (409)
+    sub_b = tmp_path / "f10_undo_collision"
+    sub_b.mkdir()
+    cfg_b, paths_b, adapter_b, db_b, zid_b = _save_admission_seed_beim_sqlite(sub_b, "20261228101011")
+    assert adapter_b.update_word_selection(zid_b, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der")
+    words_b0 = _step724_cold_full_words(db_b, zid_b)
+    b_id_bei, b_id_der = words_b0[0]["id"], words_b0[1]["id"]
+
+    del_res = desk.core_edit_save(
+        zid_b,
+        [{
+            "row_id": 0, "word_id": b_id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "_delete", "value": True,
+        }],
+        cfg_b,
+        paths_b,
+        language="de",
+    )
+    restore_payload = del_res["deleted_rows"][0]["restore"]
+    assert restore_payload and restore_payload[0]["id"] == b_id_bei
+
+    desk.core_edit_save(
+        zid_b,
+        [{
+            "row_id": 0, "word_id": b_id_der, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "der", "column": "WordSource", "value": "bei",
+        }],
+        cfg_b,
+        paths_b,
+        language="de",
+    )
+    before_collision = _step724_cold_full_words(db_b, zid_b)
+    before_collision_ov = _step724_cold_overview_entries(db_b, zid_b)
+    assert [(w["id"], w["lemma"]) for w in before_collision] == [(b_id_der, "bei"), (words_b0[2]["id"], "Baum")]
+    assert before_collision_ov == [(1, 0)]
+
+    with pytest.raises(StructuredError) as undo_exc:
+        desk.core_edit_save(
+            zid_b,
+            [{
+                "row_id": 0, "word_id": b_id_bei, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "bei", "column": "_delete", "value": False, "restore": restore_payload,
+            }],
+            cfg_b,
+            paths_b,
+            language="de",
+        )
+    assert undo_exc.value.error_code == ErrorCode.ROW_STALE, undo_exc.value.error_code
+    assert _step724_cold_full_words(db_b, zid_b) == before_collision
+    assert _step724_cold_overview_entries(db_b, zid_b) == before_collision_ov
+
+    # Positive control: when sibling der moves to non-colliding 'das', Undo-restore of bei succeeds cleanly
+    desk.core_edit_save(
+        zid_b,
+        [{
+            "row_id": 0, "word_id": b_id_der, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordSource", "value": "das",
+        }],
+        cfg_b,
+        paths_b,
+        language="de",
+    )
+    restore_ok = desk.core_edit_save(
+        zid_b,
+        [{
+            "row_id": 0, "word_id": b_id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "_delete", "value": False, "restore": restore_payload,
+        }],
+        cfg_b,
+        paths_b,
+        language="de",
+    )
+    assert restore_ok["status"] == "success"
+    restored_words = _step724_cold_full_words(db_b, zid_b)
+    assert [(w["id"], w["lemma"], w["word_destination"]) for w in restored_words[:2]] == [
+        (b_id_bei, "bei", "u"),
+        (b_id_der, "das", "etot"),
+    ]
+    assert _step724_cold_overview_entries(db_b, zid_b) == [(1, 0, "das")]
+
+
+def test_save_admission_f13_sqlite_rename_chain_both_orders_and_cycle_handling(tmp_path: Path) -> None:
+    """F13 SQLite: Acyclic rename chains succeed in both orders preserving IDs/Overview; swap never raises 500."""
+    # Order 1 (releasing-second) & Order 2 (releasing-first) must yield identical durable state
+    for order_name, reverse_input in (("releasing_second", False), ("releasing_first", True)):
+        sub = tmp_path / f"f13_{order_name}"
+        sub.mkdir()
+        cfg, paths, adapter, db_path, zid = _save_admission_seed_beim_sqlite(
+            sub, f"202612281013{0 if not reverse_input else 1:02d}"
+        )
+        assert adapter.update_word_selection(zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei")
+        w0 = _step724_cold_full_words(db_path, zid)
+        id_bei, id_der, id_baum = w0[0]["id"], w0[1]["id"], w0[2]["id"]
+
+        d_bei = {
+            "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordSource", "value": "der",
+        }
+        d_der = {
+            "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "der", "column": "WordSource", "value": "das",
+        }
+        batch = [d_der, d_bei] if reverse_input else [d_bei, d_der]
+        res = desk.core_edit_save(zid, batch, cfg, paths, language="de")
+        assert res["status"] == "success", (order_name, res)
+        after = _step724_cold_full_words(db_path, zid)
+        assert [(w["id"], w["lemma"], w["word_destination"], w["selected"]) for w in after] == [
+            (id_bei, "der", "u", 1),
+            (id_der, "das", "etot", 0),
+            (id_baum, "Baum", "derevo", 0),
+        ]
+        assert _step724_cold_overview_entries(db_path, zid) == [(1, 0, "der")]
+
+        # Reverse chain (also releasing-second) restores original lemmas and Overview binding
+        rev_batch = [
+            {
+                "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "das", "column": "WordSource", "value": "der",
+            },
+            {
+                "row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "der", "column": "WordSource", "value": "bei",
+            },
+        ]
+        res_rev = desk.core_edit_save(zid, rev_batch, cfg, paths, language="de")
+        assert res_rev["status"] == "success"
+        restored = _step724_cold_full_words(db_path, zid)
+        assert [(w["id"], w["lemma"], w["word_destination"], w["selected"]) for w in restored] == [
+            (id_bei, "bei", "u", 1),
+            (id_der, "der", "etot", 0),
+            (id_baum, "Baum", "derevo", 0),
+        ]
+        assert _step724_cold_overview_entries(db_path, zid) == [(1, 0, "bei")]
+
+    # Two-way swap [bei -> der, der -> bei]: MUST either swap atomically OR fail with client INVALID_PAYLOAD (never 500)
+    sub_swap = tmp_path / "f13_swap"
+    sub_swap.mkdir()
+    cfg_s, paths_s, adapter_s, db_s, zid_s = _save_admission_seed_beim_sqlite(sub_swap, "20261228101302")
+    assert adapter_s.update_word_selection(zid_s, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei")
+    ws0 = _step724_cold_full_words(db_s, zid_s)
+    ov_s0 = _step724_cold_overview_entries(db_s, zid_s)
+    swap_batch = [
+        {
+            "row_id": 0, "word_id": ws0[0]["id"], "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "bei", "column": "WordSource", "value": "der",
+        },
+        {
+            "row_id": 1, "word_id": ws0[1]["id"], "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "der", "column": "WordSource", "value": "bei",
+        },
+    ]
+    try:
+        res_swap = desk.core_edit_save(zid_s, swap_batch, cfg_s, paths_s, language="de")
+    except StructuredError as swap_err:
+        assert swap_err.error_code == ErrorCode.INVALID_PAYLOAD, (
+            f"Swap must not raise server error 500/INVALID_STATE: {swap_err.error_code}"
+        )
+        assert _step724_cold_full_words(db_s, zid_s) == ws0
+        assert _step724_cold_overview_entries(db_s, zid_s) == ov_s0
+    else:
+        assert res_swap["status"] == "success"
+        ws_after = _step724_cold_full_words(db_s, zid_s)
+        assert [(w["id"], w["lemma"], w["word_destination"], w["selected"]) for w in ws_after[:2]] == [
+            (ws0[0]["id"], "der", "u", 1),
+            (ws0[1]["id"], "bei", "etot", 0),
+        ]
+        assert _step724_cold_overview_entries(db_s, zid_s) == [(1, 0, "der")]
+
+    # Real final collision [bei -> same, der -> same] MUST always reject with INVALID_PAYLOAD and unchanged DB
+    sub_col = tmp_path / "f13_collision"
+    sub_col.mkdir()
+    cfg_c, paths_c, _adapter_c, db_c, zid_c = _save_admission_seed_beim_sqlite(sub_col, "20261228101303")
+    wc0 = _step724_cold_full_words(db_c, zid_c)
+    with pytest.raises(StructuredError) as col_err:
+        desk.core_edit_save(
+            zid_c,
+            [
+                {
+                    "row_id": 0, "word_id": wc0[0]["id"], "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "bei", "column": "WordSource", "value": "same",
+                },
+                {
+                    "row_id": 1, "word_id": wc0[1]["id"], "sentence_idx": 1, "token_order": 0,
+                    "target_lemma": "der", "column": "WordSource", "value": "same",
+                },
+            ],
+            cfg_c,
+            paths_c,
+            language="de",
+        )
+    assert col_err.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert _step724_cold_full_words(db_c, zid_c) == wc0

@@ -2482,3 +2482,449 @@ def test_e2e_07_step724_r1e_r2a_native_capture_real_cli_and_persist_selection_br
     ) is False
     tsv_lines = working_tsv.read_text(encoding="utf-8").splitlines()
     assert len(tsv_lines) == 3 and "\tHeim\tдом\t1" in tsv_lines[1] and "\tBaum\tдерево\t0" in tsv_lines[2]
+
+
+def _sa1b_helpers():
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import (
+        _edit_cell_and_enter,
+        _pending_deltas,
+        _press_history_shortcut_outside_editor,
+        _seed_beim_save_admission,
+        _sorted_words,
+        _wait_for_held_route,
+        _wait_save_idle,
+    )
+
+    return (
+        _edit_cell_and_enter,
+        _pending_deltas,
+        _press_history_shortcut_outside_editor,
+        _seed_beim_save_admission,
+        _sorted_words,
+        _wait_for_held_route,
+        _wait_save_idle,
+    )
+
+
+def _sa1b_window_a_reassign_beim(page_a, edit_cell_fn) -> None:
+    save_a = page_a.get_by_test_id("kw-btn-save")
+    edit_cell_fn(page_a, "kw-cell-lemma", "neben", row_index=0)
+    with page_a.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_a.click()
+    expect(save_a).to_be_disabled()
+
+    edit_cell_fn(page_a, "kw-cell-lemma", "bei", row_index=1)
+    with page_a.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_a.click()
+    expect(save_a).to_be_disabled()
+
+
+def test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F10 UI (Edit): Reused lemma name never redirects Window B translation edit to sibling word 2."""
+    edit_cell, _pending, _shortcut, seed_beim, sorted_words, _wait_held, wait_idle = _sa1b_helpers()
+    zid = "20261228060710"
+    seed_beim(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+        w0 = sorted_words(e2e_world, zid)
+        id_bei, id_der, id_baum = w0[0]["id"], w0[1]["id"], w0[2]["id"]
+
+        # Window B stages translation edit on original bei (word 1) without saving yet
+        edit_cell(page_b, "kw-cell-translation", "B-for-original-bei", row_index=0)
+
+        # Window A renames bei -> neben, then der -> bei
+        _sa1b_window_a_reassign_beim(e2e_page, edit_cell)
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in sorted_words(e2e_world, zid)[:2]] == [
+            (id_bei, "neben", "у"),
+            (id_der, "bei", "этот"),
+        ]
+
+        # Window B submits Save -> MUST fail closed (400/409, never 200) and carry original word_id
+        with page_b.expect_response(lambda r: "/session/save" in r.url) as reply:
+            page_b.get_by_test_id("kw-btn-save").click()
+        wait_idle(page_b)
+        sent_deltas = (reply.value.request.post_data_json or {}).get("deltas") or []
+        assert reply.value.status in (400, 409), (reply.value.status, sent_deltas)
+        assert sent_deltas and sent_deltas[0].get("word_id") == id_bei, sent_deltas
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in sorted_words(e2e_world, zid)] == [
+            (id_bei, "neben", "у"),
+            (id_der, "bei", "этот"),
+            (id_baum, "Baum", "дерево"),
+        ]
+        # Window B retains the user's draft rather than silently clearing it
+        expect(page_b.get_by_test_id("kw-cell-translation").nth(0)).to_have_text("B-for-original-bei")
+
+        # Fresh correctly targeted control after reload updates ONLY word 2 (now 'bei')
+        e2e_world.reload_desk(page_b)
+        edit_cell(page_b, "kw-cell-translation", "fresh-for-word2", row_index=1)
+        with page_b.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            page_b.get_by_test_id("kw-btn-save").click()
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in sorted_words(e2e_world, zid)[:2]] == [
+            (id_bei, "neben", "у"),
+            (id_der, "bei", "fresh-for-word2"),
+        ]
+        e2e_world.reload_desk(e2e_page)
+        assert e2e_page.get_by_test_id("kw-cell-translation").all_inner_texts() == ["у", "fresh-for-word2"]
+    finally:
+        page_b.close()
+
+
+def test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F10 UI (Delete): Reused lemma name never allows Window B stale deletion to remove sibling word 2."""
+    edit_cell, _pending, _shortcut, seed_beim, sorted_words, _wait_held, wait_idle = _sa1b_helpers()
+    zid = "20261228060711"
+    seed_beim(e2e_world, zid)
+    assert e2e_world.adapter.update_word_selection(
+        zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+    ) is True
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+        w0 = sorted_words(e2e_world, zid)
+        id_bei, id_der, id_baum = w0[0]["id"], w0[1]["id"], w0[2]["id"]
+
+        # Window B selects row 0 (bei) and prepares Delete locally without saving
+        page_b.get_by_test_id("kw-lemma-row").first.click()
+        page_b.get_by_test_id("kw-btn-delete").click()
+        expect(page_b.get_by_test_id("kw-btn-save")).to_be_enabled()
+
+        # Window A renames bei -> neben, then der -> bei
+        _sa1b_window_a_reassign_beim(e2e_page, edit_cell)
+        assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "bei")]
+
+        # Window B clicks Save -> MUST fail closed (400/409, never deleting word 2) and carry original word_id
+        with page_b.expect_response(lambda r: "/session/save" in r.url) as reply:
+            page_b.get_by_test_id("kw-btn-save").click()
+        wait_idle(page_b)
+        sent_deltas = (reply.value.request.post_data_json or {}).get("deltas") or []
+        del_deltas = [d for d in sent_deltas if d.get("column") == "_delete"]
+        assert reply.value.status in (400, 409), (reply.value.status, sent_deltas)
+        assert del_deltas and del_deltas[0].get("word_id") == id_bei, sent_deltas
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in sorted_words(e2e_world, zid)] == [
+            (id_bei, "neben", "у"),
+            (id_der, "bei", "этот"),
+            (id_baum, "Baum", "дерево"),
+        ]
+        assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0, "bei")]
+
+        # Both windows show both surviving rows after reload; fresh Delete of word 1 succeeds cleanly
+        e2e_world.reload_desk(e2e_page)
+        e2e_world.reload_desk(page_b)
+        assert e2e_page.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["neben", "bei"]
+        assert page_b.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["neben", "bei"]
+
+        page_b.get_by_test_id("kw-lemma-row").first.click()
+        e2e_world.flush_pending_saves(page_b)
+        page_b.get_by_test_id("kw-btn-delete").click()
+        with page_b.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            page_b.get_by_test_id("kw-btn-save").click()
+        assert [(w["id"], w["lemma"]) for w in sorted_words(e2e_world, zid)] == [
+            (id_der, "bei"),
+            (id_baum, "Baum"),
+        ]
+    finally:
+        page_b.close()
+
+
+def test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F10 UI (Select): Delayed selection for original bei cannot select sibling word 2 after name reuse."""
+    edit_cell, _pending, _shortcut, seed_beim, sorted_words, wait_held, _wait_idle = _sa1b_helpers()
+    zid = "20261228060712"
+    seed_beim(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+        w0 = sorted_words(e2e_world, zid)
+        id_bei, id_der = w0[0]["id"], w0[1]["id"]
+
+        # Hold Window B's delayed selection save for row 0 (bei)
+        held: list = []
+        handled = False
+        page_b.route("**/session/save", lambda route: held.append(route))
+        try:
+            page_b.get_by_test_id("kw-lemma-row").first.click()
+            wait_held(page_b, held, 1)
+            held_deltas = (held[0].request.post_data_json or {}).get("deltas") or []
+
+            # Window A renames bei -> neben, then der -> bei while B's selection request is in flight
+            _sa1b_window_a_reassign_beim(e2e_page, edit_cell)
+
+            resp = held[0].fetch()
+            held[0].fulfill(response=resp)
+            handled = True
+            assert resp.status in (400, 409), (resp.status, held_deltas)
+            assert held_deltas and held_deltas[0].get("word_id") == id_bei, held_deltas
+        finally:
+            if held and not handled:
+                held[0].abort("failed")
+            page_b.unroute("**/session/save")
+
+        # Neither sibling is selected in SQLite or Overview, and Window A shows no false selection
+        after = sorted_words(e2e_world, zid)
+        assert [(w["id"], w["lemma"], w["selected"]) for w in after[:2]] == [
+            (id_bei, "neben", 0),
+            (id_der, "bei", 0),
+        ]
+        assert e2e_world.adapter.get_overview_selection_entries(zid) == []
+        expect(e2e_page.get_by_test_id("kw-lemma-row").nth(1)).to_have_attribute("data-selected", "0")
+
+        # Fresh deliberate selection after reload selects ONLY word 2 (now 'bei')
+        e2e_world.reload_desk(page_b)
+        with page_b.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            page_b.get_by_test_id("kw-lemma-row").nth(1).click()
+        after_ctrl = sorted_words(e2e_world, zid)
+        assert [(w["id"], w["lemma"], w["selected"]) for w in after_ctrl[:2]] == [
+            (id_bei, "neben", 0),
+            (id_der, "bei", 1),
+        ]
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-lemma-row").nth(0)).to_have_attribute("data-selected", "0")
+        expect(e2e_page.get_by_test_id("kw-lemma-row").nth(1)).to_have_attribute("data-selected", "1")
+    finally:
+        page_b.close()
+
+
+def test_save_admission_f10_ui_undo_delete_restore_sibling_collision_returns_409(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F10 UI (Undo restore): Restoring deleted bei after Window B renames der -> bei returns 409 with zero dupes."""
+    edit_cell, _pending, shortcut, seed_beim, sorted_words, _wait_held, wait_idle = _sa1b_helpers()
+    zid = "20261228060713"
+    seed_beim(e2e_world, zid)
+    assert e2e_world.adapter.update_word_selection(
+        zid, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="der"
+    ) is True
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+        w0 = sorted_words(e2e_world, zid)
+        id_der, id_baum = w0[1]["id"], w0[2]["id"]
+
+        # Window A selects and deletes bei (word 1) and saves cleanly
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-lemma-row").first.click()
+        e2e_world.flush_pending_saves(e2e_page)
+        e2e_page.get_by_test_id("kw-btn-delete").click()
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-save").click()
+        expect(e2e_page.get_by_test_id("kw-btn-save")).to_be_disabled()
+        assert [(w["id"], w["lemma"]) for w in sorted_words(e2e_world, zid)] == [
+            (id_der, "der"),
+            (id_baum, "Baum"),
+        ]
+
+        # Window B reloads to see surviving der, renames der -> bei, and saves cleanly
+        e2e_world.reload_desk(page_b)
+        edit_cell(page_b, "kw-cell-lemma", "bei", row_index=0)
+        with page_b.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            page_b.get_by_test_id("kw-btn-save").click()
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in sorted_words(e2e_world, zid)] == [
+            (id_der, "bei", "этот"),
+            (id_baum, "Baum", "дерево"),
+        ]
+        assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0)]
+
+        # Window A executes Undo (Ctrl+Z) and clicks Save -> MUST return HTTP 409 ROW_STALE (never 500 or 200)
+        shortcut(e2e_page, "Control+z")
+        expect(e2e_page.get_by_test_id("kw-btn-save")).to_be_enabled()
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url) as undo_reply:
+            e2e_page.get_by_test_id("kw-btn-save").click()
+        wait_idle(e2e_page)
+        assert undo_reply.value.status == 409, (undo_reply.value.status, undo_reply.value.text())
+        assert (undo_reply.value.json() or {}).get("error_code") == "ROW_STALE"
+
+        # Definite 409 conflict must NOT wedge Window A into an unresolved deletion receipt fence:
+        # abandoning the conflicting Undo via Redo (Ctrl+Y) must return cleanly to non-dirty without /save-receipt
+        receipt_calls: list[str] = []
+        e2e_page.on(
+            "request",
+            lambda req: receipt_calls.append(req.url) if "/session/save-receipt" in req.url else None,
+        )
+        shortcut(e2e_page, "Control+y")
+        assert e2e_page.evaluate("() => window.isDirty()") is False, (
+            "Definite 409 conflict wedged unresolved deletion fence after Redo"
+        )
+        flush_after_redo = e2e_page.evaluate("() => window.flushPendingSaves().then(() => true, () => false)")
+        assert flush_after_redo is True and receipt_calls == [], (flush_after_redo, receipt_calls)
+
+        # Cold SQLite and Overview preserve word 2 unchanged with zero duplicate bei rows
+        after = sorted_words(e2e_world, zid)
+        assert [(w["id"], w["lemma"], w["word_destination"]) for w in after] == [
+            (id_der, "bei", "этот"),
+            (id_baum, "Baum", "дерево"),
+        ]
+        assert e2e_world.adapter.get_overview_selection_entries(zid) == [(1, 0)]
+
+        e2e_world.reload_desk(e2e_page)
+        e2e_world.reload_desk(page_b)
+        assert e2e_page.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["bei"]
+        assert page_b.get_by_test_id("kw-cell-lemma").all_inner_texts() == ["bei"]
+    finally:
+        page_b.close()
+
+
+def test_save_admission_f15_ui_lost_rename_reply_then_undo_blocks_dependent_actions(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F15 UI: Lost rename 200 + Undo to empty local diff stays dirty/recoverable and blocks Delete/dependent ops."""
+    edit_cell, _pending, shortcut, _seed_beim, sorted_words, wait_held, wait_idle = _sa1b_helpers()
+    zid = e2e_world.seed_two_sentence_session("20261228060715")
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+    # Pre-select row 0 cleanly so clicking Delete tests the unresolved-Save fence with zero extra selection deltas
+    e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    expect(row0).to_have_attribute("data-selected", "1")
+
+    # Commit Haus -> Heim in SQLite, then drop ONLY response delivery
+    edit_cell(e2e_page, "kw-cell-lemma", "Heim")
+    held: list = []
+    e2e_page.route("**/session/save", lambda route: held.append(route))
+    try:
+        e2e_page.evaluate("() => { window.__f15Save = window.onSaveClick(false); }")
+        wait_held(e2e_page, held, 1)
+        resp = held[0].fetch()
+        assert resp.status == 200
+        assert [w["lemma"] for w in sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+        held[0].abort("failed")
+        wait_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # Undo back to Haus -> local diff is empty [], yet durable state is unresolved!
+    shortcut(e2e_page, "Control+z")
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Haus")
+
+    assert e2e_page.evaluate("() => window.isDirty()") is True, "False clean after Undo over lost rename reply"
+    expect(save_btn).to_be_enabled()
+    flush_ok = e2e_page.evaluate("() => window.flushPendingSaves().then(() => true, () => false)")
+    assert flush_ok is False, "flushPendingSaves must reject while ordinary Save outcome is unresolved"
+
+    # Dependent commands (Delete, Export, Re-text, Re-word) MUST be blocked without mutating or dispatching
+    dep_reqs: list[str] = []
+
+    def _record_dep(req) -> None:
+        if any(ep in req.url for ep in ("/session/export", "/session/retext", "/session/reword")):
+            dep_reqs.append(req.url)
+
+    e2e_page.on("request", _record_dep)
+    e2e_page.get_by_test_id("kw-btn-delete").click()
+    expect(row0).to_be_visible()
+    e2e_page.get_by_test_id("kw-btn-export").click()
+    e2e_page.get_by_test_id("kw-btn-retext").click()
+    e2e_page.get_by_test_id("kw-btn-reword").click()
+    e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    assert dep_reqs == [], f"Dependent requests dispatched over unresolved Save: {dep_reqs}"
+    assert [w["lemma"] for w in sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+
+    # Deliberate recovery via Save reconciles Heim and persists user's requested reversal back to Haus
+    save_btn.click()
+    wait_idle(e2e_page)
+    if e2e_page.evaluate("() => window.isDirty()") is True:
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        wait_idle(e2e_page)
+    expect(save_btn).to_be_disabled()
+    assert e2e_page.evaluate("() => window.isDirty()") is False
+    assert [w["lemma"] for w in sorted_words(e2e_world, zid)] == ["Haus", "Baum"]
+
+    # Reopen confirms Haus, and Redo remains valid
+    shortcut(e2e_page, "Control+y")
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert [w["lemma"] for w in sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+
+
+def test_save_admission_f16_ui_concurrent_same_field_409_draft_and_safe_undo(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F16 UI (owner-locked): Stale same-field write returns 409, keeps draft, shows committed value, blocks Undo."""
+    edit_cell, _pending, shortcut, _seed_beim, sorted_words, _wait_held, wait_idle = _sa1b_helpers()
+    zid = e2e_world.seed_two_sentence_session("20261228060716")
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+
+        # Window B starts editing Haus translation; Window A edits and saves same field first
+        edit_cell(page_b, "kw-cell-translation", "draft-B")
+        edit_cell(e2e_page, "kw-cell-translation", "written-A")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-save").click()
+        assert sorted_words(e2e_world, zid)[0]["word_destination"] == "written-A"
+        expect(page_b.get_by_test_id("kw-cell-translation").first).to_have_text("draft-B")
+
+        # Window B saves stale draft-B -> MUST receive HTTP 409 ROW_STALE, retain draft-B, and show written-A
+        with page_b.expect_response(lambda r: "/session/save" in r.url) as stale_reply:
+            page_b.get_by_test_id("kw-btn-save").click()
+        wait_idle(page_b)
+        assert stale_reply.value.status == 409, (stale_reply.value.status, stale_reply.value.text())
+        assert (stale_reply.value.json() or {}).get("error_code") == "ROW_STALE"
+        assert sorted_words(e2e_world, zid)[0]["word_destination"] == "written-A"
+        expect(page_b.get_by_test_id("kw-cell-translation").first).to_have_text("draft-B")
+        visible_text = page_b.locator("body").inner_text()
+        assert "written-A" in visible_text, (
+            f"Current durable value 'written-A' not shown in UI feedback: {visible_text}"
+        )
+
+        # Window B local Undo MUST NEVER silently overwrite Window A's committed written-A back to 'дом'
+        shortcut(page_b, "Control+z")
+        if not page_b.get_by_test_id("kw-btn-save").is_disabled():
+            with page_b.expect_response(lambda r: "/session/save" in r.url) as undo_reply:
+                page_b.get_by_test_id("kw-btn-save").click()
+            wait_idle(page_b)
+            assert undo_reply.value.status == 409, (undo_reply.value.status, undo_reply.value.text())
+        assert sorted_words(e2e_world, zid)[0]["word_destination"] == "written-A"
+
+        e2e_world.reload_desk(e2e_page)
+        e2e_world.reload_desk(page_b)
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("written-A")
+        expect(page_b.get_by_test_id("kw-cell-translation").first).to_have_text("written-A")
+
+        # Positive controls: independent fields on same row + independent session succeed concurrently
+        zid_ind = e2e_world.seed_two_sentence_session("20261228060717")
+        zid_other = e2e_world.seed_two_sentence_session("20261228060718")
+        e2e_world.open_desk(e2e_page, zid_ind, wait_sse=True)
+        e2e_world.open_desk(page_b, zid_ind, wait_sse=True)
+
+        edit_cell(page_b, "kw-cell-lemma", "Heim")
+        edit_cell(e2e_page, "kw-cell-translation", "dom-A")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-save").click()
+        with page_b.expect_response(lambda r: "/session/save" in r.url) as ind_reply:
+            page_b.get_by_test_id("kw-btn-save").click()
+        assert ind_reply.value.status == 200, (ind_reply.value.status, ind_reply.value.text())
+        assert [(w["lemma"], w["word_destination"]) for w in sorted_words(e2e_world, zid_ind)] == [
+            ("Heim", "dom-A"),
+            ("Baum", "дерево"),
+        ]
+
+        e2e_world.open_desk(page_b, zid_other, wait_sse=True)
+        edit_cell(page_b, "kw-cell-translation", "other-session-ok")
+        with page_b.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            page_b.get_by_test_id("kw-btn-save").click()
+        assert sorted_words(e2e_world, zid_other)[0]["word_destination"] == "other-session-ok"
+    finally:
+        page_b.close()
