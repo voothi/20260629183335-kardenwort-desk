@@ -96,6 +96,7 @@ from kardenwort_desk import (
     checked_provider_rows,
     reword_query_occurrences,
     reword_query_provenances,
+    reword_query_word_ids,
     _shared_word_str_pairs,
     _word_occurrence_map_key,
     commit_reword_sqlite,
@@ -175,7 +176,8 @@ def format_storage_update_rows(adapter, zid, rows, headers, roles, provenances):
             and (token_col in headers or 'TokenOrder' in headers)
             and (roles or {}).get('sentence_index', 'SentenceSourceIndex') in headers):
         metadata = dict(row_occurrences=reword_query_occurrences(adapter, zid),
-                        occurrence_provenances=reword_query_provenances(adapter, zid))
+                        occurrence_provenances=reword_query_provenances(adapter, zid),
+                        occurrence_word_ids=reword_query_word_ids(adapter, zid))
     return format_update_rows_dict(rows, headers, roles, row_provenances=provenances, **metadata)
 
 
@@ -204,6 +206,14 @@ def recovery_row_order(rows, headers, roles, memo):
     return [row for key, row in sorted(zip(keys, rows), key=lambda pair: rank.get(pair[0], len(rank)))]
 
 
+def _word_ids_metadata_map(words: Sequence[Mapping[str, Any]], shared: Set[Tuple[str, str]]) -> Dict[Any, int]:
+    return {
+        _word_occurrence_map_key(word, shared): int(word['id'])
+        for word in words
+        if type(word.get('id')) is int and word['id'] >= 1
+    }
+
+
 def restored_occurrence_metadata(restored):
     """Project occurrence facts without reading outside the restored transaction."""
     words = restored.get('words', [])
@@ -217,7 +227,11 @@ def restored_occurrence_metadata(restored):
     }
     provenances = {_word_occurrence_map_key(word, shared):
         word.get('word_provenance', '') for word in words}
-    return dict(row_occurrences=occurrences, occurrence_provenances=provenances)
+    return dict(
+        row_occurrences=occurrences,
+        occurrence_provenances=provenances,
+        occurrence_word_ids=_word_ids_metadata_map(words, shared),
+    )
 
 
 def recovery_update_rows(restored, rows, headers, roles):
@@ -425,7 +439,23 @@ def _apply_committed_recovery_metadata(snapshot, arbiter, zid, restored, memo):
         snapshot['stage'] = 'finished'
 
 
-def committed_recovery_snapshot(arbiter, zid):
+def _optional_qs_client_id(qs: Mapping[str, Sequence[str]]) -> Optional[str]:
+    vals = qs.get('client_id')
+    if not vals:
+        return None
+    raw = str(vals[0] or '').strip()
+    return raw or None
+
+
+def _attach_client_save_ordering_snapshot(snapshot: Dict[str, Any], arbiter: Any, zid: str, client_id: Optional[str]) -> None:
+    if not client_id or not hasattr(arbiter, 'get_client_save_ordering_status'):
+        return
+    last_seq, in_flight = arbiter.get_client_save_ordering_status(zid, client_id)
+    snapshot['client_last_save_seq'] = last_seq
+    snapshot['client_in_flight_save_seqs'] = in_flight
+
+
+def committed_recovery_snapshot(arbiter, zid, client_id: Optional[str] = None):
     adapter = getattr(arbiter, 'storage_adapter', None) or get_storage_adapter(
         arbiter.config, arbiter.resolved_paths, read_only=True)
     with arbiter._lock:
@@ -451,6 +481,7 @@ def committed_recovery_snapshot(arbiter, zid):
                 fingerprint=snapshot['fingerprint'], translatedText=snapshot['translatedText'])
             _bump_arbiter_revision_locked(arbiter, zid)
     _attach_work_evidence(snapshot, arbiter, zid, restored)
+    _attach_client_save_ordering_snapshot(snapshot, arbiter, zid, client_id)
     return snapshot
 
 
@@ -3823,6 +3854,10 @@ class SessionArbiter:
         self._session_last_used: Dict[str, float] = {}
         self._active_session_ops: Dict[str, int] = {}
         self._session_io_gates: Dict[str, List[Any]] = {}
+        self._save_order_gates: Dict[str, List[Any]] = {}
+        self._client_save_seqs: Dict[Tuple[str, str], int] = {}
+        self._client_in_flight_saves: Dict[Tuple[str, str], Set[int]] = {}
+        self._field_write_chains: Dict[Tuple[str, Any], Tuple[str, int, Set[Any], Any]] = {}
         self._session_cache_max = _positive_int_config(
             config, "server", "session_cache_max", _DEFAULT_SESSION_CACHE_MAX
         )
@@ -3865,6 +3900,7 @@ class SessionArbiter:
             with self._lock:
                 for z in clean_zids:
                     self._evict_session_locked(z)
+                    self._clear_session_save_ordering_locked(z)
 
     def _is_session_active_locked(self, session_zid: str, active_progressive: set) -> bool:
         if session_zid in active_progressive:
@@ -3897,11 +3933,154 @@ class SessionArbiter:
             for _, zid in idle_entries[:excess]:
                 self._evict_session_locked(zid)
         rev_limit = max(self._session_cache_max * 4, 256)
+        pinned = set(self.sessions) | active_progressive | set(self._active_session_ops) | set(self._session_io_gates)
         if len(self._session_revisions) > rev_limit:
-            pinned = set(self.sessions) | active_progressive | set(self._active_session_ops) | set(self._session_io_gates)
             stale_revs = [z for z in list(self._session_revisions) if z not in pinned]
             for z in stale_revs[:len(self._session_revisions) - rev_limit]:
                 self._session_revisions.pop(z, None)
+        self._prune_save_ordering_locked(pinned)
+
+    def _clear_session_save_ordering_locked(self, session_zid: str) -> None:
+        for key in [k for k in self._client_save_seqs if k[0] == session_zid]:
+            self._client_save_seqs.pop(key, None)
+        for key in [k for k in self._field_write_chains if k[0] == session_zid]:
+            self._field_write_chains.pop(key, None)
+
+    def _prune_save_ordering_locked(self, pinned: Set[str]) -> None:
+        seq_limit = max(self._session_cache_max * 8, 512)
+        if len(self._client_save_seqs) > seq_limit:
+            stale = [k for k in list(self._client_save_seqs) if k[0] not in pinned and k not in self._client_in_flight_saves]
+            for k in stale[:len(self._client_save_seqs) - seq_limit]:
+                self._client_save_seqs.pop(k, None)
+        chain_limit = max(self._session_cache_max * 16, 1024)
+        if len(self._field_write_chains) > chain_limit:
+            stale_c = [k for k in list(self._field_write_chains) if k[0] not in pinned]
+            for k in stale_c[:len(self._field_write_chains) - chain_limit]:
+                self._field_write_chains.pop(k, None)
+
+    @contextmanager
+    def _save_order_gate(self, session_zid: str):
+        with self._lock:
+            entry = self._save_order_gates.get(session_zid)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._save_order_gates[session_zid] = entry
+            entry[1] += 1
+            gate_lock = entry[0]
+        gate_lock.acquire()
+        try:
+            yield
+        finally:
+            gate_lock.release()
+            with self._lock:
+                cur = self._save_order_gates.get(session_zid)
+                if cur is not None and cur[0] is gate_lock:
+                    cur[1] -= 1
+                    if cur[1] <= 0:
+                        del self._save_order_gates[session_zid]
+
+    @contextmanager
+    def _track_client_save_in_flight(
+        self,
+        session_zid: str,
+        client_id: Optional[str],
+        client_save_seq: Optional[int],
+    ):
+        if client_id is None or client_save_seq is None:
+            yield
+            return
+        key = (session_zid, client_id)
+        with self._lock:
+            self._client_in_flight_saves.setdefault(key, set()).add(client_save_seq)
+        try:
+            yield
+        finally:
+            with self._lock:
+                active = self._client_in_flight_saves.get(key)
+                if active is not None:
+                    active.discard(client_save_seq)
+                    if not active:
+                        self._client_in_flight_saves.pop(key, None)
+
+    def get_client_save_ordering_status(self, session_zid: str, client_id: str) -> Tuple[int, List[int]]:
+        key = (session_zid, client_id)
+        with self._lock:
+            last_seq = self._client_save_seqs.get(key, 0)
+            in_flight = sorted(self._client_in_flight_saves.get(key, ()))
+        return last_seq, in_flight
+
+    def _check_client_save_seq_admissible(
+        self,
+        session_zid: str,
+        client_id: Optional[str],
+        client_save_seq: Optional[int],
+    ) -> None:
+        if client_id is None or client_save_seq is None:
+            return
+        with self._lock:
+            last_seq = self._client_save_seqs.get((session_zid, client_id), 0)
+        if client_save_seq <= last_seq:
+            raise StructuredError(ErrorCode.ROW_STALE, "Superseded save request from this view.")
+
+    def _snapshot_client_field_chains(
+        self,
+        session_zid: str,
+        client_id: Optional[str],
+        client_save_seq: Optional[int],
+    ) -> Optional[Dict[Any, Tuple[Any, Any]]]:
+        if client_id is None or client_save_seq is None:
+            return None
+        with self._lock:
+            return {
+                field_key: (frozenset(bases), cur_val)
+                for (s_zid, field_key), (owner_cid, last_seq, bases, cur_val) in self._field_write_chains.items()
+                if s_zid == session_zid and owner_cid == client_id and last_seq < client_save_seq
+            }
+
+    def _record_committed_save_ordering(
+        self,
+        session_zid: str,
+        client_id: Optional[str],
+        client_save_seq: Optional[int],
+        applied_writes: Sequence[Tuple[Any, ...]],
+    ) -> None:
+        with self._lock:
+            if client_id is not None and client_save_seq is not None:
+                key = (session_zid, client_id)
+                if client_save_seq > self._client_save_seqs.get(key, 0):
+                    self._client_save_seqs[key] = client_save_seq
+            for entry in applied_writes:
+                tag = entry[0]
+                if tag == "invalidate_all":
+                    for fk in [k for k in self._field_write_chains if k[0] == session_zid]:
+                        self._field_write_chains.pop(fk, None)
+                elif tag == "invalidate":
+                    inv_ids = set(entry[1])
+                    for fk in [
+                        k for k in self._field_write_chains
+                        if k[0] == session_zid and isinstance(k[1], tuple) and k[1][0] in inv_ids
+                    ]:
+                        self._field_write_chains.pop(fk, None)
+                elif tag == "field":
+                    _, field_key, pre_val, new_val = entry
+                    full_key = (session_zid, field_key)
+                    if client_id is not None and client_save_seq is not None:
+                        existing = self._field_write_chains.get(full_key)
+                        if (
+                            existing is not None
+                            and existing[0] == client_id
+                            and existing[1] < client_save_seq
+                            and existing[3] == pre_val
+                        ):
+                            self._field_write_chains[full_key] = (
+                                client_id, client_save_seq, set(existing[2]) | {pre_val}, new_val
+                            )
+                        else:
+                            self._field_write_chains[full_key] = (
+                                client_id, client_save_seq, {pre_val}, new_val
+                            )
+                    else:
+                        self._field_write_chains.pop(full_key, None)
 
     @contextmanager
     def _session_io_gate(self, session_zid: str):
@@ -4245,12 +4424,17 @@ class SessionArbiter:
         language: Optional[str] = None,
         zid: Optional[str] = None,
         receipt: Optional[SaveReceipt] = None,
+        client_id: Optional[str] = None,
+        client_save_seq: Optional[int] = None,
     ) -> Dict[str, Any]:
         session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
         req_zid = _validate_optional_http_zid(zid) or generate_unique_zid()
         validated_lang = _validate_optional_http_language(language)
         try:
             bundle_contracts.validate_save_deltas_batch(deltas)
+            norm_client_id, norm_client_seq = bundle_contracts.parse_optional_client_save_ordering(
+                client_id, client_save_seq
+            )
         except bundle_contracts.BundleContractError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         adapter = getattr(self, 'storage_adapter', None) or get_storage_adapter(self.config, self.resolved_paths)
@@ -4258,34 +4442,47 @@ class SessionArbiter:
         if is_sqlite and receipt is not None and receipt.session != session_zid:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save receipt session mismatch')
 
-        with self._active_session_op(session_zid):
-            pre_gen, pre_id, pre_rev, memo_lang, memo_path = self._capture_save_pre_state(session_zid)
-            committed_snapshot: Dict[str, Any] = {}
-            save_kwargs = dict(
-                tsv_path_or_session=session_zid,
-                deltas=deltas,
-                config=self.config,
-                resolved_paths=self.resolved_paths,
-                fingerprint=fingerprint,
-                zid=req_zid,
-                language=validated_lang or _validate_optional_http_language(memo_lang),
-                snapshot_out=committed_snapshot if (pre_id is not None and is_sqlite) else None,
-                explicit_session_key=True,
-            )
-            if receipt is not None:
-                if not is_sqlite:
-                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save recovery requires SQLite')
-                save_kwargs['receipt'] = receipt
-            if is_sqlite:
-                res = core_edit_save(**save_kwargs)
-            else:
-                with self._session_io_gate(session_zid):
+        with self._active_session_op(session_zid), self._track_client_save_in_flight(
+            session_zid, norm_client_id, norm_client_seq
+        ):
+            with self._save_order_gate(session_zid):
+                pre_gen, pre_id, pre_rev, memo_lang, memo_path = self._capture_save_pre_state(session_zid)
+                committed_snapshot: Dict[str, Any] = {}
+                applied_writes: List[Tuple[Any, ...]] = []
+                field_chains = self._snapshot_client_field_chains(session_zid, norm_client_id, norm_client_seq)
+                save_kwargs = dict(
+                    tsv_path_or_session=session_zid,
+                    deltas=deltas,
+                    config=self.config,
+                    resolved_paths=self.resolved_paths,
+                    fingerprint=fingerprint,
+                    zid=req_zid,
+                    language=validated_lang or _validate_optional_http_language(memo_lang),
+                    snapshot_out=committed_snapshot if (pre_id is not None and is_sqlite) else None,
+                    explicit_session_key=True,
+                    field_write_chains=field_chains,
+                    applied_writes_out=applied_writes,
+                    pre_plan_check=lambda: self._check_client_save_seq_admissible(
+                        session_zid, norm_client_id, norm_client_seq
+                    ),
+                )
+                if receipt is not None:
+                    if not is_sqlite:
+                        raise StructuredError(ErrorCode.INVALID_PAYLOAD, 'Save recovery requires SQLite')
+                    save_kwargs['receipt'] = receipt
+                if is_sqlite:
                     res = core_edit_save(**save_kwargs)
+                else:
+                    with self._session_io_gate(session_zid):
+                        res = core_edit_save(**save_kwargs)
 
-            if res.pop('_receipt_duplicate', False) or res.get('status') == 'uncommitted':
-                return res
-            if is_sqlite and res.get('session_zid') != session_zid:
-                raise StructuredError(ErrorCode.INVALID_STATE, 'Save acknowledgement session mismatch')
+                if res.pop('_receipt_duplicate', False) or res.get('status') == 'uncommitted':
+                    return res
+                if is_sqlite and res.get('session_zid') != session_zid:
+                    raise StructuredError(ErrorCode.INVALID_STATE, 'Save acknowledgement session mismatch')
+                self._record_committed_save_ordering(
+                    session_zid, norm_client_id, norm_client_seq, applied_writes
+                )
             self._publish_save_snapshot(
                 adapter, session_zid, res, committed_snapshot, pre_gen, pre_id, pre_rev, memo_path,
             )
@@ -7963,7 +8160,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return
 
     @staticmethod
-    def _parse_session_save_body(body: Dict[str, Any]) -> Tuple[str, List[Dict[str, Any]], Optional[str], Optional[str]]:
+    def _parse_session_save_body(
+        body: Dict[str, Any],
+    ) -> Tuple[str, List[Dict[str, Any]], Optional[str], Optional[str], Optional[str], Optional[int]]:
         session_zid = body.get('session_zid')
         if not session_zid:
             raise StructuredError(ErrorCode.MISSING_FIELD, "Missing 'session_zid' in payload")
@@ -7973,7 +8172,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         deltas = body.get('deltas', [])
         if not isinstance(deltas, list) or any(not isinstance(item, dict) for item in deltas):
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Field 'deltas' must be a list of delta objects")
-        return session_zid, deltas, req_zid, language
+        try:
+            client_id, client_save_seq = bundle_contracts.parse_optional_client_save_ordering(
+                body.get('client_id'), body.get('client_save_seq')
+            )
+        except bundle_contracts.BundleContractError as exc:
+            raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+        return session_zid, deltas, req_zid, language, client_id, client_save_seq
 
     def _route_session_save(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
@@ -7981,13 +8186,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        session_zid, deltas, req_zid, language = self._parse_session_save_body(body)
+        session_zid, deltas, req_zid, language, client_id, client_save_seq = self._parse_session_save_body(body)
         params = dict(
             session_zid=session_zid,
             deltas=deltas,
             fingerprint=body.get('fingerprint'),
             language=language,
             zid=req_zid,
+            client_id=client_id,
+            client_save_seq=client_save_seq,
         )
         try:
             if 'save_request_id' in body or path == '/session/save-receipt':
@@ -8144,7 +8351,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._authenticate_token(require_configured=True)
         zid = _parse_session_status_zid(qs)
         if qs.get('committed') == ['1']:
-            self._send_json(200, committed_recovery_snapshot(self.server.arbiter, zid))
+            self._send_json(200, committed_recovery_snapshot(self.server.arbiter, zid, client_id=_optional_qs_client_id(qs)))
             return
 
         mapping_path = None

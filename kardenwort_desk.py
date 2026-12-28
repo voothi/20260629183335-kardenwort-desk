@@ -6795,7 +6795,7 @@ class SqliteStorageAdapter(StorageAdapter):
     def _normalize_target_lemma(target_lemma: Optional[str]) -> Optional[str]:
         if target_lemma is None:
             return None
-        clean = str(target_lemma).strip().lower()
+        clean = bundle_contracts.normalize_lemma_key(target_lemma)
         return clean or None
 
     @staticmethod
@@ -17110,12 +17110,15 @@ html, body {{
     row_provenances = {}
     row_occurrences = {}
     occurrence_provenances = {}
+    occurrence_word_ids = {}
     if isinstance(preloaded_bundle, dict) and preloaded_bundle.get("words"):
         from kardenwort_db import parse_extra_fields_strict as _parse_ef
         bundle_words = preloaded_bundle["words"]
         shared_bundle_pairs = _shared_word_str_pairs(bundle_words)
         for w in bundle_words:
             occ_map_key = _word_occurrence_map_key(w, shared_bundle_pairs)
+            if is_sqlite and type(w.get("id")) is int and w["id"] >= 1:
+                occurrence_word_ids[occ_map_key] = w["id"]
             _occ = _parse_ef(w.get("extra_fields"), record_label=f"word_id={w.get('id', '?')}").get("occurrence_data")
             if isinstance(_occ, dict) and len(_occ) > 0:
                 row_occurrences[occ_map_key] = sanitize_occurrence_translations(_occ)
@@ -17137,6 +17140,8 @@ html, body {{
                     shared_db_pairs = _shared_word_str_pairs(db_words)
                     for w in db_words:
                         occ_map_key = _word_occurrence_map_key(w, shared_db_pairs)
+                        if type(w.get("id")) is int and w["id"] >= 1:
+                            occurrence_word_ids[occ_map_key] = w["id"]
                         _occ = _parse_ef(w.get("extra_fields"), record_label=f"word_id={w.get('id', '?')}").get("occurrence_data")
                         if isinstance(_occ, dict) and len(_occ) > 0:
                             row_occurrences[occ_map_key] = sanitize_occurrence_translations(_occ)
@@ -17148,7 +17153,7 @@ html, body {{
                                 row_provenances[t_ord] = w_prov
                                 if t_ord.isdigit():
                                     row_provenances[int(t_ord)] = w_prov
-                    if row_provenances or occurrence_provenances:
+                    if row_provenances or occurrence_provenances or occurrence_word_ids:
                         break
 
 
@@ -18317,13 +18322,23 @@ html, body {{
             except Exception:
                 occ_attr = ""
 
+        row_word_id = (
+            _lookup_occ_map(occurrence_word_ids, sent_idx_val, token_order_val, lemma_val)
+            if occurrence_word_ids
+            else None
+        )
         occurrence_target = _desk_atomic_targets.get(str(row_id))
+        if occurrence_target is not None:
+            occurrence_target = dict(occurrence_target)
+            if row_word_id is not None:
+                occurrence_target["word_id"] = int(row_word_id)
         occurrence_targets = [occurrence_target] if occurrence_target else []
         targets_attr = html.escape(json.dumps(occurrence_targets), quote=True)
         tok_ord_attr = html.escape(str(token_order_val), quote=True)
         sent_idx_attr = html.escape(str(sent_idx_val), quote=True)
+        word_id_attr = f' data-word-id="{int(row_word_id)}"' if row_word_id is not None else ""
         row_html_line = (
-            f'<tr data-row-id="{row_id}" data-token-order="{tok_ord_attr}"{occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="{sent_idx_attr}" data-selected="{is_selected}" data-testid="kw-lemma-row" class="{row_highlight_class}">'
+            f'<tr data-row-id="{row_id}"{word_id_attr} data-token-order="{tok_ord_attr}"{occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="{sent_idx_attr}" data-selected="{is_selected}" data-testid="kw-lemma-row" class="{row_highlight_class}">'
             f'<td class="{inflected_class} col-inflected" data-col="{inflected_col_attr}" data-testid="kw-cell-inflected"{inflected_title_attr}><div class="scrollable-cell">{html.escape(inflected_val)}</div></td>'
             f'<td class="{lemma_class} col-lemma" data-col="{lemma_col_attr}" data-testid="kw-cell-lemma"{lemma_title_attr}><div class="scrollable-cell">{html.escape(lemma_val)}</div></td>'
             f'<td class="{trans_class} col-translation" data-col="{trans_col_attr}" data-testid="kw-cell-translation"{prov_attr}><div class="scrollable-cell"{prov_attr}>{trans_cell_html}</div></td>'
@@ -18335,7 +18350,7 @@ html, body {{
             f'</tr>'
         )
         table_rows.append(row_html_line)
-        all_word_objs.append({
+        word_obj = {
             "row_id": str(row_id),
             "token_order": str(token_order_val),
             "sentence_idx": str(sent_idx_val),
@@ -18360,7 +18375,10 @@ html, body {{
             "occurrence_data": _row_occ,
             "occurrence_targets": occurrence_targets,
             "row_html": row_html_line,
-        })
+        }
+        if row_word_id is not None:
+            word_obj["word_id"] = int(row_word_id)
+        all_word_objs.append(word_obj)
     table_rows_html = "" if is_mismatch else "\n".join(table_rows)
 
     token_manifest = []
@@ -18917,12 +18935,30 @@ html, body {{
             ov_hl_class = "highlight-orange"
             if ov_is_sel == "1":
                 ov_hl_class += " selected kw-row-selected"
-            overview_targets = [_ov_atomic_targets.get(str(mid)) for mid in matched_ids]
-            overview_targets = overview_targets if all(overview_targets) else []
+            overview_targets_raw = [_ov_atomic_targets.get(str(mid)) for mid in matched_ids]
+            overview_targets = []
+            if all(overview_targets_raw):
+                for mid, raw_tgt in zip(matched_ids, overview_targets_raw):
+                    tgt_copy = dict(raw_tgt)
+                    if occurrence_word_ids and 0 <= mid < len(overview_data_rows):
+                        r_mid = overview_data_rows[mid]
+                        m_lem = r_mid[col_lemma] if col_lemma != -1 and len(r_mid) > col_lemma else ""
+                        m_wid = _lookup_occ_map(
+                            occurrence_word_ids, tgt_copy.get("sentence_idx"), tgt_copy.get("token_order"), m_lem
+                        )
+                        if m_wid is not None:
+                            tgt_copy["word_id"] = int(m_wid)
+                    overview_targets.append(tgt_copy)
+            ov_single_wid = (
+                overview_targets[0].get("word_id")
+                if len(overview_targets) == 1 and overview_targets[0].get("word_id") is not None
+                else None
+            )
+            ov_word_id_attr = f' data-word-id="{int(ov_single_wid)}"' if ov_single_wid is not None else ""
             targets_attr = html.escape(json.dumps(overview_targets), quote=True)
             ov_tok_ord_attr = html.escape(str(ov_token_order), quote=True)
             ov_row_html = (
-                f'<tr data-row-id="{primary_id}"{all_ids_attr} data-token-order="{ov_tok_ord_attr}"{ov_occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="0" data-selected="{ov_is_sel}" data-testid="kw-lemma-row" class="{ov_hl_class}">'
+                f'<tr data-row-id="{primary_id}"{ov_word_id_attr}{all_ids_attr} data-token-order="{ov_tok_ord_attr}"{ov_occ_attr} data-occurrence-targets="{targets_attr}" data-sentence-idx="0" data-selected="{ov_is_sel}" data-testid="kw-lemma-row" class="{ov_hl_class}">'
                 f'<td class="{inflected_class} col-inflected" data-col="{inflected_col_attr}" data-testid="kw-cell-inflected"{ov_inf_title}><div class="scrollable-cell">{html.escape(ov_inflected)}</div></td>'
                 f'<td class="{lemma_class} col-lemma" data-col="{lemma_col_attr}" data-testid="kw-cell-lemma"{ov_lemma_title}><div class="scrollable-cell">{html.escape(ov_lemma)}</div></td>'
                 f'<td class="{trans_class} col-translation" data-col="{trans_col_attr}" data-testid="kw-cell-translation"{ov_prov_attr}><div class="scrollable-cell"{ov_prov_attr}>{ov_trans_html}</div></td>'
@@ -18933,7 +18969,7 @@ html, body {{
                 f'{ov_dynamic_tds}'
                 f'</tr>'
             )
-            overview_word_objs.append({
+            ov_word_obj = {
                 "row_id": str(primary_id),
                 "all_row_ids": [str(x) for x in matched_ids],
                 "token_order": str(ov_token_order),
@@ -18959,7 +18995,10 @@ html, body {{
                 "occurrence_data": ov_row_occ,
                 "occurrence_targets": overview_targets,
                 "row_html": ov_row_html,
-            })
+            }
+            if ov_single_wid is not None:
+                ov_word_obj["word_id"] = int(ov_single_wid)
+            overview_word_objs.append(ov_word_obj)
 
         master_card = {
             "index": 0,
@@ -23373,7 +23412,7 @@ def cmd_reprocess_worker(args):
 _update_seq_counter = 0
 
 def format_update_rows_dict(data_rows, headers, role_fields, class_cols=None, row_provenances=None,
-                            row_occurrences=None, occurrence_provenances=None):
+                            row_occurrences=None, occurrence_provenances=None, occurrence_word_ids=None):
     col_lemma = _resolve_header_index(headers, role_fields, ('lemma',), ('WordSource',))
     col_inflected = _resolve_header_index(headers, role_fields, ('inflected',), ('WordSourceInflectedForm',))
     col_inflected2 = _resolve_header_index(headers, role_fields, ('inflected2', 'inflected_2'), ('WordSourceInflectedForm2',))
@@ -23419,6 +23458,10 @@ def format_update_rows_dict(data_rows, headers, role_fields, class_cols=None, ro
             "sentence_source": row_sentence,
             "inflected_tooltip": inf_tooltip,
         }
+        if occurrence_word_ids:
+            row_wid = _lookup_occ_map(occurrence_word_ids, sent_idx_val, token_order_val, lemma_val)
+            if row_wid is not None:
+                row_obj["word_id"] = int(row_wid)
         occurrence = _lookup_occ_map(row_occurrences, sent_idx_val, token_order_val, lemma_val)
         if occurrence:
             clean_occurrence = sanitize_occurrence_translations(occurrence)
@@ -25619,7 +25662,7 @@ def _shared_word_str_pairs(words):
 def _word_occurrence_map_key(word, shared_pairs):
     pair = (str(word['sentence_index']), str(word['token_order']))
     if pair in shared_pairs:
-        norm_lemma = str(word.get('lemma') or '').strip().lower()
+        norm_lemma = bundle_contracts.normalize_lemma_key(word.get('lemma'))
         return (*pair, norm_lemma) if norm_lemma else pair
     return pair
 
@@ -25632,7 +25675,7 @@ def _int_occ_pair(s_str, t_str):
 
 def _occ_lookup_candidates(s_str, t_str, lemma):
     int_pair = _int_occ_pair(s_str, t_str)
-    norm_lemma = str(lemma or '').strip().lower()
+    norm_lemma = bundle_contracts.normalize_lemma_key(lemma)
     candidates = []
     if norm_lemma:
         candidates.append((s_str, t_str, norm_lemma))
@@ -25669,6 +25712,18 @@ def reword_query_provenances(adapter, session_zid):
     shared = _shared_word_str_pairs(words)
     return {_word_occurrence_map_key(word, shared): word.get('word_provenance', '')
             for word in words}
+
+
+def reword_query_word_ids(adapter, session_zid):
+    if getattr(adapter, 'backend_name', '') != 'sqlite':
+        return {}
+    words = adapter.db.get_words_by_session(session_zid)
+    shared = _shared_word_str_pairs(words)
+    return {
+        _word_occurrence_map_key(word, shared): int(word['id'])
+        for word in words
+        if type(word.get('id')) is int and word['id'] >= 1
+    }
 
 
 def _canonicalize_sqlite_role_values(values, roles):
@@ -26083,6 +26138,12 @@ def _tsv_find_unique_role_header_index(
     return matched[0]
 
 
+def _extract_desk_columns_dict(mapping: Any) -> Dict[str, str]:
+    if mapping and "desk_columns" in mapping:
+        return dict(mapping["desk_columns"])
+    return {}
+
+
 def _tsv_resolve_save_header_plan(headers: Sequence[str], mapping: Any, editable_cols: Sequence[str]) -> Dict[str, Any]:
     headers_list = list(headers)
     headers_lower = _tsv_build_unique_headers_lower(headers_list)
@@ -26122,6 +26183,7 @@ def _tsv_resolve_save_header_plan(headers: Sequence[str], mapping: Any, editable
         [role_fields.get("selected"), *_tsv_mapped_role_names(mapping, "selected"), "deskselected", "selected"],
         "selected",
     )
+    lemma_col_name = headers_list[lemma_col_idx] if lemma_col_idx >= 0 else ""
     return {
         "headers": headers_list,
         "headers_lower": headers_lower,
@@ -26131,6 +26193,8 @@ def _tsv_resolve_save_header_plan(headers: Sequence[str], mapping: Any, editable
         "sent_col_idx": sent_col_idx,
         "tok_col_idx": tok_col_idx,
         "lemma_col_idx": lemma_col_idx,
+        "lemma_col_name": lemma_col_name,
+        "desk_columns": _extract_desk_columns_dict(mapping),
     }
 
 
@@ -26316,16 +26380,119 @@ def _plan_tsv_delete_or_restore_delta(
     }
 
 
-def _format_tsv_cell_edit_value(col_name: str, val: Any, is_selection: bool, mapping: Any) -> str:
-    if is_selection:
-        if not isinstance(val, (str, int, bool)):
-            raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Selection column '{col_name}' value is invalid.")
-        return "1" if selection_is_selected(val) else ""
-    if not isinstance(val, str):
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"TSV edit value for column '{col_name}' must be a string.")
+def _validate_save_delta_envelope(delta: Mapping[str, Any]) -> Tuple[Any, str, Any]:
+    row_id, col_name = delta.get("row_id"), delta.get("column")
+    if row_id is None or not isinstance(col_name, str) or not col_name.strip() or delta.get("value") is None:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Each delta must have 'row_id', 'column', and 'value'")
+    return row_id, col_name, delta["value"]
+
+
+def _parse_save_word_id(delta: Mapping[str, Any]) -> Optional[int]:
+    try:
+        return bundle_contracts.parse_word_id_aliases(delta)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+
+def _chain_satisfies_expected(
+    field_write_chains: Optional[Mapping[Any, Any]],
+    key: Any,
+    expected_val: Any,
+    actual_val: Any,
+) -> bool:
+    if not field_write_chains:
+        return False
+    chain = field_write_chains.get(key)
+    return bool(chain is not None and chain[1] == actual_val and expected_val in chain[0])
+
+
+def _validate_save_expected_value(
+    raw_expected: Any,
+    *,
+    is_selection: bool,
+    col_name: str,
+    mapping: Any,
+) -> Any:
+    try:
+        if is_selection:
+            return int(bundle_contracts.parse_strict_selection_write_value(raw_expected, field_name="expected_value"))
+        text_val = bundle_contracts.parse_strict_text_write_value(raw_expected, field_name="expected_value")
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
     if _is_gender_edit_column(col_name, mapping):
-        return _grammar_normalize_gender_code(val) or ""
-    return val
+        return _grammar_normalize_gender_code(text_val) or ""
+    return text_val
+
+
+def _format_tsv_cell_edit_value(
+    col_name: str,
+    val: Any,
+    is_selection: bool,
+    mapping: Any,
+    *,
+    is_lemma: bool = False,
+) -> str:
+    try:
+        validated = bundle_contracts.validate_save_delta_value(
+            val, field_name=col_name, is_selection=is_selection, is_lemma=is_lemma
+        )
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+    if is_selection:
+        return "1" if validated else ""
+    if _is_gender_edit_column(col_name, mapping):
+        return _grammar_normalize_gender_code(validated) or ""
+    return validated
+
+
+def _resolve_tsv_edit_column(col_name: str, header_plan: Dict[str, Any]) -> Tuple[bool, bool, int]:
+    is_selection = is_selected_column(col_name, selected_column=header_plan["selected_col_name"])
+    semantic_field = bundle_contracts.resolve_save_semantic_field(col_name, header_plan.get("desk_columns"))
+    if is_selection:
+        eff_col_low = header_plan["selected_col_name"].strip().lower()
+    elif semantic_field == "lemma" and header_plan.get("lemma_col_name"):
+        eff_col_low = header_plan["lemma_col_name"].strip().lower()
+    else:
+        eff_col_low = col_name.strip().lower()
+    if eff_col_low not in header_plan["editable_lower"]:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' is not inline-editable.")
+    col_idx = header_plan["headers_lower"].get(eff_col_low, -1)
+    if col_idx < 0:
+        raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' not found in TSV headers.")
+    is_lemma_edit = (col_idx == header_plan["lemma_col_idx"]) or (semantic_field == "lemma")
+    return is_selection, is_lemma_edit, col_idx
+
+
+def _check_tsv_expected_value(
+    delta: Mapping[str, Any],
+    actual_val: str,
+    is_selection: bool,
+    col_name: str,
+    mapping: Any,
+    target_idx: int,
+    col_idx: int,
+    field_write_chains: Optional[Mapping[Any, Any]],
+) -> None:
+    if "expected_value" not in delta:
+        return
+    expected_norm = _validate_save_expected_value(
+        delta["expected_value"], is_selection=is_selection, col_name=col_name, mapping=mapping
+    )
+    if is_selection:
+        actual_norm: Any = int(selection_is_selected(actual_val))
+    elif _is_gender_edit_column(col_name, mapping):
+        actual_norm = _grammar_normalize_gender_code(actual_val) or ""
+    else:
+        actual_norm = actual_val
+    if actual_norm == expected_norm:
+        return
+    if _chain_satisfies_expected(field_write_chains, (target_idx, col_idx), expected_norm, actual_norm):
+        return
+    raise StructuredError(
+        ErrorCode.ROW_STALE,
+        f"Field '{col_name}' was modified concurrently.",
+        details={"conflict_field": col_name, "row_id": target_idx, "current_value": actual_norm},
+    )
 
 
 def _plan_tsv_cell_edit_delta(
@@ -26336,24 +26503,25 @@ def _plan_tsv_cell_edit_delta(
     eff_s: Optional[int],
     norm_lemma: Optional[str],
     mapping: Any,
+    field_write_chains: Optional[Mapping[Any, Any]] = None,
 ) -> Dict[str, Any]:
     col_name = str(delta["column"])
-    is_selection = is_selected_column(col_name, selected_column=header_plan["selected_col_name"])
-    eff_col_low = header_plan["selected_col_name"].strip().lower() if is_selection else col_name.strip().lower()
-    if eff_col_low not in header_plan["editable_lower"]:
-        raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' is not inline-editable.")
-    col_idx = header_plan["headers_lower"].get(eff_col_low, -1)
-    if col_idx < 0:
-        raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{col_name}' not found in TSV headers.")
+    is_selection, is_lemma_edit, col_idx = _resolve_tsv_edit_column(col_name, header_plan)
     target_idx = _tsv_resolve_target_idx(original_rows, header_plan, delta, parsed_row_id, eff_s, norm_lemma)
-    formatted_val = _format_tsv_cell_edit_value(col_name, delta["value"], is_selection, mapping)
-    is_lemma_edit = (col_idx == header_plan["lemma_col_idx"])
+    formatted_val = _format_tsv_cell_edit_value(
+        col_name, delta["value"], is_selection, mapping, is_lemma=is_lemma_edit
+    )
+    actual_val = original_rows[target_idx][col_idx] if len(original_rows[target_idx]) > col_idx else ""
+    _check_tsv_expected_value(
+        delta, actual_val, is_selection, col_name, mapping, target_idx, col_idx, field_write_chains
+    )
     return {
         "kind": "edit",
         "delta": delta,
         "target_idx": target_idx,
         "col_idx": col_idx,
         "value": formatted_val,
+        "pre_value": actual_val,
         "is_selection": is_selection,
         "is_lemma_edit": is_lemma_edit,
     }
@@ -26364,16 +26532,11 @@ def _plan_tsv_save_delta(
     original_rows: Sequence[Sequence[str]],
     header_plan: Dict[str, Any],
     mapping: Any,
+    field_write_chains: Optional[Mapping[Any, Any]] = None,
 ) -> Dict[str, Any]:
-    row_id, col_name, val = delta.get("row_id"), delta.get("column"), delta.get("value")
-    if row_id is None or not isinstance(col_name, str) or val is None:
-        raise StructuredError(ErrorCode.INVALID_STATE, "Each delta must have 'row_id', 'column', and 'value'")
+    row_id, col_name, _val = _validate_save_delta_envelope(delta)
     parsed_row_id = SqliteStorageAdapter._parse_selector_int(row_id, field_name="row_id", minimum=0)
-    try:
-        word_id = bundle_contracts.parse_word_id_aliases(delta)
-    except bundle_contracts.BundleContractError as exc:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
-    if word_id is not None:
+    if _parse_save_word_id(delta) is not None:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, "Working TSV does not support verifiable word_id selectors")
     _s_idx, _target_s, _ov_flag, eff_s = SqliteStorageAdapter._resolve_effective_sentence(
         delta.get("sentence_idx"), delta.get("target_sentence_idx"), delta.get("overview")
@@ -26381,10 +26544,26 @@ def _plan_tsv_save_delta(
     norm_lemma = SqliteStorageAdapter._parse_opt_target_lemma(delta.get("target_lemma"))
     if col_name == "_delete":
         return _plan_tsv_delete_or_restore_delta(delta, original_rows, header_plan, parsed_row_id, eff_s, norm_lemma)
-    return _plan_tsv_cell_edit_delta(delta, original_rows, header_plan, parsed_row_id, eff_s, norm_lemma, mapping)
+    return _plan_tsv_cell_edit_delta(
+        delta, original_rows, header_plan, parsed_row_id, eff_s, norm_lemma, mapping, field_write_chains
+    )
+
+
+def _check_tsv_duplicate_ordinary_edits(planned_ops: Sequence[Dict[str, Any]]) -> None:
+    seen_cells: Set[Tuple[int, int]] = set()
+    for op in planned_ops:
+        if op["kind"] == "edit" and not op["is_selection"]:
+            cell_key = (op["target_idx"], op["col_idx"])
+            if cell_key in seen_cells:
+                raise StructuredError(
+                    ErrorCode.INVALID_PAYLOAD,
+                    f"Duplicate edit for TSV row {op['target_idx']} column '{op['delta']['column']}'",
+                )
+            seen_cells.add(cell_key)
 
 
 def _check_tsv_plan_conflicts(planned_ops: Sequence[Dict[str, Any]]) -> None:
+    _check_tsv_duplicate_ordinary_edits(planned_ops)
     deleted_indices: Set[int] = set()
     for op in planned_ops:
         kind = op["kind"]
@@ -26627,6 +26806,103 @@ def _resolve_sqlite_edit_identity_role(col_name: str, mapping: Any) -> Optional[
     return None
 
 
+_SQLITE_DIRECT_TEXT_SAVE_COLS = frozenset({
+    "quotation",
+    "lemma",
+    "inflected_form",
+    "word_destination",
+    "word_destination_inflected",
+    "morphology",
+    "ipa",
+    "pos",
+    "gender",
+    "deck",
+    "classification_oxford",
+    "classification_goethe",
+    "leitner_due",
+})
+
+
+def _validate_sqlite_edit_value(col_name: str, raw_val: Any, *, is_selection: bool, is_lemma: bool) -> Any:
+    try:
+        return bundle_contracts.validate_save_delta_value(
+            raw_val, field_name=col_name, is_selection=is_selection, is_lemma=is_lemma
+        )
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+
+
+def _read_sqlite_current_field_value(
+    edit_row: Mapping[str, Any],
+    col_name: str,
+    semantic_field: str,
+    mapping: Any,
+) -> str:
+    if semantic_field in _SQLITE_DIRECT_TEXT_SAVE_COLS:
+        raw = edit_row.get(semantic_field)
+        if semantic_field == "word_destination" and is_stored_translation_failure(raw):
+            return ""
+        if semantic_field == "gender":
+            return _grammar_normalize_gender_code(raw) or ""
+        return "" if raw is None else str(raw)
+    from kardenwort_db import parse_extra_fields_strict
+    ef_dict = parse_extra_fields_strict(
+        edit_row.get("extra_fields"), record_label=f"word_id={edit_row.get('id', '?')}"
+    )
+    raw_extra = ef_dict.get(col_name)
+    return "" if raw_extra is None else str(raw_extra)
+
+
+def _read_sqlite_overview_member_selected(
+    conn,
+    storage_adapter,
+    session_zid: str,
+    sentence_index: int,
+    token_order: int,
+    lemma: Any,
+) -> int:
+    entries = set(storage_adapter.get_overview_selection_entries(session_zid, _connection=conn))
+    norm_lem = bundle_contracts.normalize_lemma_key(lemma)
+    if (sentence_index, token_order) in entries or (sentence_index, token_order, norm_lem) in entries:
+        return 1
+    return 0
+
+
+def _check_sqlite_expected_value(
+    delta: Mapping[str, Any],
+    *,
+    actual_val: Any,
+    is_selection: bool,
+    col_name: str,
+    resolved_word_id: int,
+    semantic_field: str,
+    sentence_idx: int,
+    token_order: int,
+    mapping: Any,
+    field_write_chains: Optional[Mapping[Any, Any]],
+) -> None:
+    if "expected_value" not in delta:
+        return
+    expected_norm = _validate_save_expected_value(
+        delta["expected_value"], is_selection=is_selection, col_name=col_name, mapping=mapping
+    )
+    if actual_val == expected_norm:
+        return
+    if _chain_satisfies_expected(field_write_chains, (resolved_word_id, semantic_field), expected_norm, actual_val):
+        return
+    raise StructuredError(
+        ErrorCode.ROW_STALE,
+        f"Field '{col_name}' was modified concurrently.",
+        details={
+            "conflict_field": col_name,
+            "word_id": resolved_word_id,
+            "sentence_idx": sentence_idx,
+            "token_order": token_order,
+            "current_value": actual_val,
+        },
+    )
+
+
 def _plan_sqlite_save_delta(
     conn,
     storage_adapter,
@@ -26635,23 +26911,33 @@ def _plan_sqlite_save_delta(
     *,
     selected_col_name: str,
     editable_cols_lower: Set[str],
+    editable_semantic_fields: Set[str],
+    desk_columns: Mapping[str, str],
+    mapping: Any,
     receipt: Any,
     restoration_records_fn: Any,
+    field_write_chains: Optional[Mapping[Any, Any]] = None,
 ) -> Dict[str, Any]:
     """Validate and resolve one Save delta against the pre-edit SQLite transaction state."""
-    row_id, col_name, val = delta.get("row_id"), delta.get("column"), delta.get("value")
-    if row_id is None or not isinstance(col_name, str) or val is None:
-        raise StructuredError(ErrorCode.INVALID_STATE, "Each delta requires row_id, column and value")
+    row_id, col_name, val = _validate_save_delta_envelope(delta)
     parsed_row_id = SqliteStorageAdapter._parse_selector_int(row_id, field_name="row_id", minimum=0)
-    is_selection = is_selected_column(col_name, selected_column=selected_col_name)
+    semantic_field = (
+        "_delete" if col_name == "_delete"
+        else bundle_contracts.resolve_save_semantic_field(col_name, desk_columns)
+    )
+    is_selection = (col_name != "_delete") and (
+        semantic_field == "selected" or is_selected_column(col_name, selected_column=selected_col_name)
+    )
     effective_col = selected_col_name if is_selection else col_name
-    if effective_col != "_delete" and effective_col.lower() not in editable_cols_lower:
+    if (
+        effective_col != "_delete"
+        and not is_selection
+        and effective_col.lower() not in editable_cols_lower
+        and semantic_field not in editable_semantic_fields
+    ):
         raise StructuredError(ErrorCode.DESK_FAILED, f"Column '{effective_col}' is not inline-editable.")
 
-    try:
-        word_id = bundle_contracts.parse_word_id_aliases(delta)
-    except bundle_contracts.BundleContractError as exc:
-        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+    word_id = _parse_save_word_id(delta)
     target_lemma_norm = SqliteStorageAdapter._parse_opt_target_lemma(delta.get("target_lemma"))
     target_lemma = delta.get("target_lemma")
     raw_s_idx = delta.get("sentence_idx")
@@ -26737,29 +27023,62 @@ def _plan_sqlite_save_delta(
             )
             if ov_target is None:
                 raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
+            sel_bool = _validate_sqlite_edit_value(col_name, val, is_selection=True, is_lemma=False)
+            pre_ov_sel = _read_sqlite_overview_member_selected(
+                conn, storage_adapter, session_zid,
+                int(ov_target["sentence_index"]), int(ov_target["token_order"]), ov_target.get("lemma"),
+            )
+            _check_sqlite_expected_value(
+                delta,
+                actual_val=pre_ov_sel,
+                is_selection=True,
+                col_name=col_name,
+                resolved_word_id=int(ov_target["id"]),
+                semantic_field="overview_selected",
+                sentence_idx=int(ov_target["sentence_index"]),
+                token_order=int(ov_target["token_order"]),
+                mapping=mapping,
+                field_write_chains=field_write_chains,
+            )
             return {
                 "kind": "select_overview",
                 "delta": delta,
                 "resolved_word_id": int(ov_target["id"]),
                 "sentence_index": int(ov_target["sentence_index"]),
                 "token_order": int(ov_target["token_order"]),
-                "selected_value": int(selection_is_selected(val)),
+                "selected_value": int(sel_bool),
+                "pre_value": pre_ov_sel,
             }
         if eff_s is None and parsed_s is not None and parsed_s < 1 and word_id is None:
             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
         sel_row = SqliteStorageAdapter._resolve_target_word_row(
             conn, session_zid, eff_s, t_ord,
             word_id=word_id, target_lemma=target_lemma,
-            select_cols="id, session_zid, sentence_index, token_order, lemma",
+            select_cols="id, session_zid, sentence_index, token_order, lemma, selected",
             multi_sent_error_code=ErrorCode.INVALID_PAYLOAD,
         )
         if sel_row is None:
             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
+        sel_bool = _validate_sqlite_edit_value(col_name, val, is_selection=True, is_lemma=False)
+        pre_word_sel = int(selection_is_selected(sel_row.get("selected")))
+        _check_sqlite_expected_value(
+            delta,
+            actual_val=pre_word_sel,
+            is_selection=True,
+            col_name=col_name,
+            resolved_word_id=int(sel_row["id"]),
+            semantic_field="selected",
+            sentence_idx=int(sel_row["sentence_index"]),
+            token_order=int(sel_row["token_order"]),
+            mapping=mapping,
+            field_write_chains=field_write_chains,
+        )
         return {
             "kind": "select_word",
             "delta": delta,
             "resolved_word_id": int(sel_row["id"]),
-            "selected_value": int(selection_is_selected(val)),
+            "selected_value": int(sel_bool),
+            "pre_value": pre_word_sel,
         }
 
     # Inline word edit
@@ -26771,10 +27090,27 @@ def _plan_sqlite_save_delta(
     edit_row = SqliteStorageAdapter._resolve_target_word_row(
         conn, session_zid, sentence_idx, token_order,
         word_id=word_id, target_lemma=target_lemma,
-        select_cols="id, session_zid, sentence_index, token_order, lemma",
+        select_cols="*",
     )
     if edit_row is None:
         raise StructuredError(ErrorCode.NOT_FOUND, "Edited occurrence not found")
+    is_lemma_edit = (semantic_field == "lemma")
+    validated_val = _validate_sqlite_edit_value(col_name, val, is_selection=False, is_lemma=is_lemma_edit)
+    actual_val = _read_sqlite_current_field_value(edit_row, col_name, semantic_field, mapping)
+    _check_sqlite_expected_value(
+        delta,
+        actual_val=actual_val,
+        is_selection=False,
+        col_name=col_name,
+        resolved_word_id=int(edit_row["id"]),
+        semantic_field=semantic_field,
+        sentence_idx=int(edit_row["sentence_index"]),
+        token_order=int(edit_row["token_order"]),
+        mapping=mapping,
+        field_write_chains=field_write_chains,
+    )
+    pre_lemma_norm = bundle_contracts.normalize_lemma_key(edit_row.get("lemma"))
+    new_lemma_norm = bundle_contracts.normalize_lemma_key(validated_val) if is_lemma_edit else None
     return {
         "kind": "edit_word",
         "delta": delta,
@@ -26782,7 +27118,43 @@ def _plan_sqlite_save_delta(
         "sentence_idx": int(edit_row["sentence_index"]),
         "token_order": int(edit_row["token_order"]),
         "target_lemma": target_lemma if target_lemma_norm else edit_row.get("lemma"),
+        "semantic_field": semantic_field,
+        "value": validated_val,
+        "pre_value": actual_val,
+        "pre_lemma_norm": pre_lemma_norm,
+        "new_lemma_norm": new_lemma_norm,
     }
+
+
+def _reorder_sqlite_dependent_renames(planned_ops: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Order acyclic dependent lemma renames (releaser before consumer) and reject cycles before mutation."""
+    moves: List[Tuple[int, Tuple[int, int], str, str]] = [
+        (slot_idx, (int(op["sentence_idx"]), int(op["token_order"])), op["pre_lemma_norm"], op["new_lemma_norm"])
+        for slot_idx, op in enumerate(planned_ops)
+        if op["kind"] == "edit_word"
+        and op.get("semantic_field") == "lemma"
+        and op.get("pre_lemma_norm") != op.get("new_lemma_norm")
+    ]
+    if len(moves) <= 1:
+        return list(planned_ops)
+    try:
+        ordered = bundle_contracts.order_dependent_lemma_renames(moves)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+    if ordered == list(range(len(moves))):
+        return list(planned_ops)
+    move_slots = {m[0] for m in moves}
+    first_slot = moves[0][0]
+    ordered_rename_ops = [planned_ops[moves[pos][0]] for pos in ordered]
+    result: List[Dict[str, Any]] = []
+    inserted = False
+    for idx, op in enumerate(planned_ops):
+        if idx == first_slot and not inserted:
+            result.extend(ordered_rename_ops)
+            inserted = True
+        if idx not in move_slots:
+            result.append(op)
+    return result
 
 
 def _validate_sqlite_planned_batch_conflicts(
@@ -26791,7 +27163,7 @@ def _validate_sqlite_planned_batch_conflicts(
     planned_ops: Sequence[Dict[str, Any]],
     mapping: Any,
 ) -> None:
-    """Reject intra-batch double-delete, op-after-delete, conflicting restores, and final identity collisions."""
+    """Reject duplicate cell edits, double-delete, op-after-delete, conflicting restores, and final collisions."""
     if not planned_ops:
         return
     live_by_id: Dict[int, Dict[str, Any]] = {
@@ -26803,6 +27175,7 @@ def _validate_sqlite_planned_batch_conflicts(
     }
     deleted_ids: Set[int] = set()
     restored_ids: Set[int] = set()
+    seen_ordinary_edits: Set[Tuple[int, str]] = set()
     restored_no_id_seq = -1
     touched_identity_coords: Set[Tuple[int, int]] = set()
 
@@ -26819,9 +27192,16 @@ def _validate_sqlite_planned_batch_conflicts(
             if wid in deleted_ids or wid not in live_by_id:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, f"Cannot apply {kind} to word_id={wid} deleted in same batch")
             if kind == "edit_word":
+                cell_key = (wid, op["semantic_field"])
+                if cell_key in seen_ordinary_edits:
+                    raise StructuredError(
+                        ErrorCode.INVALID_PAYLOAD,
+                        f"Duplicate edit for word_id={wid} field '{op['semantic_field']}'",
+                    )
+                seen_ordinary_edits.add(cell_key)
                 id_role = _resolve_sqlite_edit_identity_role(op["delta"]["column"], mapping)
                 if id_role is not None:
-                    live_by_id[wid][id_role] = str(op["delta"]["value"])
+                    live_by_id[wid][id_role] = op["value"]
                     touched_identity_coords.add((int(live_by_id[wid]["sentence_index"]), int(live_by_id[wid]["token_order"])))
         elif kind == "restore":
             for rec in op["records"]:
@@ -27064,6 +27444,7 @@ def _apply_planned_sqlite_save_op(
         if cursor.rowcount != 1:
             raise StructuredError(ErrorCode.NOT_FOUND, "Selection occurrence not found")
         return
+    val = op["value"]
     if _is_gender_edit_column(col_name, mapping):
         val = _grammar_normalize_gender_code(val)
     if not save_inline_word(
@@ -27073,6 +27454,48 @@ def _apply_planned_sqlite_save_op(
         resolved_word_id=op["resolved_word_id"],
     ):
         raise StructuredError(ErrorCode.NOT_FOUND, "Edited occurrence not found")
+
+
+def _collect_sqlite_applied_writes(planned_ops: Sequence[Dict[str, Any]], mapping: Any) -> List[Tuple[Any, ...]]:
+    writes: List[Tuple[Any, ...]] = []
+    for op in planned_ops:
+        kind = op["kind"]
+        if kind == "edit_word":
+            new_val = (
+                _grammar_normalize_gender_code(op["value"]) or ""
+                if _is_gender_edit_column(op["delta"]["column"], mapping)
+                else op["value"]
+            )
+            writes.append(("field", (op["resolved_word_id"], op["semantic_field"]), op["pre_value"], new_val))
+        elif kind == "select_word":
+            writes.append(("field", (op["resolved_word_id"], "selected"), op["pre_value"], op["selected_value"]))
+        elif kind == "select_overview":
+            writes.append(("field", (op["resolved_word_id"], "overview_selected"), op["pre_value"], op["selected_value"]))
+        elif kind == "delete":
+            writes.append(("invalidate", tuple(op["word_ids"])))
+        elif kind == "restore":
+            writes.append(("invalidate", tuple(r["id"] for r in op["records"] if r.get("id") is not None)))
+    return writes
+
+
+def _collect_tsv_applied_writes(planned_ops: Sequence[Dict[str, Any]], mapping: Any) -> List[Tuple[Any, ...]]:
+    writes: List[Tuple[Any, ...]] = []
+    for op in planned_ops:
+        kind = op["kind"]
+        if kind == "edit":
+            if op["is_selection"]:
+                pre_v: Any = int(selection_is_selected(op["pre_value"]))
+                new_v: Any = int(selection_is_selected(op["value"]))
+            elif _is_gender_edit_column(op["delta"]["column"], mapping):
+                pre_v = _grammar_normalize_gender_code(op["pre_value"]) or ""
+                new_v = _grammar_normalize_gender_code(op["value"]) or ""
+            else:
+                pre_v = op["pre_value"]
+                new_v = op["value"]
+            writes.append(("field", (op["target_idx"], op["col_idx"]), pre_v, new_v))
+        else:
+            writes.append(("invalidate_all", ()))
+    return writes
 
 
 def core_edit_save(
@@ -27088,6 +27511,9 @@ def core_edit_save(
     receipt=None,
     *,
     explicit_session_key: bool = False,
+    field_write_chains: Optional[Mapping[Any, Any]] = None,
+    applied_writes_out: Optional[List[Tuple[Any, ...]]] = None,
+    pre_plan_check: Optional[Callable[[], None]] = None,
 ):
     from kardenwort_save_receipts import restoration_records
 
@@ -27118,6 +27544,10 @@ def core_edit_save(
         if selected_col_name.lower() not in [c.lower() for c in editable_cols]:
             editable_cols.append(selected_col_name)
         editable_cols_lower = {c.lower() for c in editable_cols}
+        desk_columns = _extract_desk_columns_dict(mapping)
+        editable_semantic_fields = {
+            bundle_contracts.resolve_save_semantic_field(c, desk_columns) for c in editable_cols
+        }
 
         deleted_rows: List[Dict[str, Any]] = []
         committed_shared_selection = None
@@ -27135,6 +27565,8 @@ def core_edit_save(
                         return {"status": "uncommitted"}
                     return dict(json.loads(prior['outcome']), _receipt_duplicate=True)
             storage_adapter._assert_existing_active_session_in_conn(conn, session_zid)
+            if pre_plan_check is not None:
+                pre_plan_check()
             restored = edit_save_projection(
                 storage_adapter, session_zid, deltas, selected_col_name, fingerprint, connection=conn
             )
@@ -27148,14 +27580,19 @@ def core_edit_save(
                     delta,
                     selected_col_name=selected_col_name,
                     editable_cols_lower=editable_cols_lower,
+                    editable_semantic_fields=editable_semantic_fields,
+                    desk_columns=desk_columns,
+                    mapping=mapping,
                     receipt=receipt,
                     restoration_records_fn=restoration_records,
+                    field_write_chains=field_write_chains,
                 )
                 if op["kind"] in ("select_overview", "select_word"):
                     has_selection_mutation = True
                 planned_ops.append(op)
 
             _validate_sqlite_planned_batch_conflicts(conn, session_zid, planned_ops, mapping)
+            planned_ops = _reorder_sqlite_dependent_renames(planned_ops)
 
             produced_deletions: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
             for op in planned_ops:
@@ -27210,6 +27647,8 @@ def core_edit_save(
             if receipt is not None:
                 receipt.store(conn, result)
 
+        if applied_writes_out is not None:
+            applied_writes_out.extend(_collect_sqlite_applied_writes(planned_ops, mapping))
         if snapshot_out is not None and committed_headers is not None and committed_rows is not None:
             snapshot_out["headers"] = list(committed_headers)
             snapshot_out["data_rows"] = [list(row) for row in committed_rows]
@@ -27272,10 +27711,15 @@ def core_edit_save(
             current_fp = compute_content_fingerprint(data_rows)
             if fingerprint != current_fp:
                 raise StructuredError(ErrorCode.ROW_STALE, f"Row content hash mismatch. Rendered: {fingerprint}, Current: {current_fp}")
+        if pre_plan_check is not None:
+            pre_plan_check()
 
         header_plan = _tsv_resolve_save_header_plan(headers, mapping, editable_cols)
         original_rows = tuple(tuple(r) for r in data_rows)
-        planned_ops = [_plan_tsv_save_delta(delta, original_rows, header_plan, mapping) for delta in deltas]
+        planned_ops = [
+            _plan_tsv_save_delta(delta, original_rows, header_plan, mapping, field_write_chains)
+            for delta in deltas
+        ]
         final_rows, deleted_rows, has_selection_mutation = _apply_tsv_save_plan(
             original_rows, planned_ops, header_plan
         )
@@ -27292,6 +27736,8 @@ def core_edit_save(
             purpose=tsv_contracts.TSV_WRITE_PURPOSE_WORKING,
             mapping=mapping,
         )
+        if applied_writes_out is not None:
+            applied_writes_out.extend(_collect_tsv_applied_writes(planned_ops, mapping))
         new_fingerprint = compute_content_fingerprint(final_rows)
         session_zid = extract_zid(tsv_path)
 

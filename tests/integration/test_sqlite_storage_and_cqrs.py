@@ -6946,13 +6946,33 @@ def test_step724_phase2_r2_sqlite_renamed_deletion_inverse_and_controls(tmp_path
         ]
         assert _step724_cold_overview_entries(db_path, owner) == [(1, 0)]
 
-    # 2. Chained rename (last edit wins) + NFD/Unicode display preservation + custom mapped lemma column
-    chain_batch = [
+    # 2. Duplicate same-field rename in one batch fails closed (F8/D8 breaking admission), while
+    #    sequential rename + NFD/Unicode display preservation + Delete + Undo + custom mapped lemma work cleanly
+    dup_chain_batch = [
         {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
          "column": "WordSource", "value": "Huette"},
         {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
          "column": "WordSource", "value": "U\u0308ber"},
         {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+         "column": "_delete", "value": True},
+    ]
+    before_dup_words = _step724_cold_full_words(db_path, ord_zid)
+    with pytest.raises(StructuredError) as dup_exc:
+        desk.core_edit_save(ord_zid, dup_chain_batch, cfg, paths, language="de")
+    assert dup_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert _step724_cold_full_words(db_path, ord_zid) == before_dup_words
+
+    step1_res = desk.core_edit_save(
+        ord_zid,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+          "column": "WordSource", "value": "Huette"}],
+        cfg, paths, language="de",
+    )
+    assert step1_res["status"] == "success"
+    chain_batch = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Huette",
+         "column": "WordSource", "value": "U\u0308ber"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Huette",
          "column": "_delete", "value": True},
     ]
     chain_res = desk.core_edit_save(ord_zid, chain_batch, cfg, paths, language="de")

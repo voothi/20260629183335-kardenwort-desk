@@ -6014,3 +6014,135 @@ def test_save_admission_f24_d14_http_chain_fallback_and_locked_preference_contro
                 "live:google",
                 "live:google",
             ]
+
+
+def test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14(tmp_path: Path) -> None:
+    """Phase 2A edges: first/mid/last atomic rejection, Overview selection, word_id projection, pipelined F14+F16."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner = "20261228201001"
+        rows = [
+            ["0", "Beim", "bei", "u", "1", "Beim Haus.", "U doma.", "", "", "1"],
+            ["0", "Beim", "der", "etot", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["0", "Baum", "Baum", "derevo", "2", "Der Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner, rows)
+        assert env.adapter.update_word_selection(
+            owner, 0, 0, True, target_sentence_idx=1, overview=True, target_lemma="bei"
+        ) is True
+        words0, ov0, rcpts0 = _step724_http_cold_state(db_path, owner)
+        id_bei, id_der, id_baum = words0[0]["id"], words0[1]["id"], words0[2]["id"]
+
+        # 1. Invalid lemma/selection in FIRST, MIDDLE, and LAST positions aborts atomically with 0 mutation
+        valid_a = {
+            "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "der", "column": "WordDestination", "value": "rollback-a",
+        }
+        valid_b = {
+            "row_id": 2, "word_id": id_baum, "sentence_idx": 2, "token_order": 0,
+            "target_lemma": "Baum", "column": "WordDestination", "value": "rollback-b",
+        }
+        bad_deltas = [
+            {"row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+             "target_lemma": "bei", "column": "WordSource", "value": "   "},
+            {"row_id": 0, "word_id": id_bei, "sentence_idx": 0, "target_sentence_idx": 1,
+             "token_order": 0, "overview": True, "target_lemma": "bei",
+             "column": "DeskSelected", "value": "oops"},
+            {"row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+             "target_lemma": "bei", "column": "DeskSelected"},
+        ]
+        for bad_d in bad_deltas:
+            for batch in ([bad_d, valid_a, valid_b], [valid_a, bad_d, valid_b], [valid_a, valid_b, bad_d]):
+                st, pay = _post_json(env.port, "/session/save", {
+                    "session_zid": owner, "language": "de", "deltas": batch,
+                })
+                assert st == 400 and pay.get("error_code") == "INVALID_PAYLOAD", (bad_d, st, pay)
+                assert _step724_http_cold_state(db_path, owner) == (words0, ov0, rcpts0)
+
+        # 2. NFC/NFD sibling collision rejected; short word & punctuation accepted on corrected Save
+        st_nfc, _ = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "deltas": [
+                {"row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                 "target_lemma": "bei", "column": "WordSource", "value": "\u00fcber"},
+                {"row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                 "target_lemma": "der", "column": "WordSource", "value": "u\u0308ber"},
+            ],
+        })
+        assert st_nfc == 400
+        assert _step724_http_cold_state(db_path, owner) == (words0, ov0, rcpts0)
+
+        st_short, _ = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "deltas": [
+                {"row_id": 0, "word_id": id_bei, "sentence_idx": 1, "token_order": 0,
+                 "target_lemma": "bei", "column": "WordSource", "value": "a"},
+                {"row_id": 2, "word_id": id_baum, "sentence_idx": 2, "token_order": 0,
+                 "target_lemma": "Baum", "column": "WordSource", "value": "z.B."},
+            ],
+        })
+        assert st_short == 200
+        assert [w["lemma"] for w in _step724_http_cold_state(db_path, owner)[0]] == ["a", "der", "z.B."]
+
+        # 3. Committed recovery projection carries authoritative SQLite word_id and client save seq
+        st_rec, pay_rec = _get_json(env.port, f"/session/status?zid={owner}&committed=1&client_id=view-pipe")
+        assert st_rec == 200, (st_rec, pay_rec)
+        rec_data = pay_rec["data"]
+        assert rec_data["client_last_save_seq"] == 0
+        assert rec_data["client_in_flight_save_seqs"] == []
+        projected_wids = [rec_data["rows"][str(i)]["word_id"] for i in range(3)]
+        assert projected_wids == [id_bei, id_der, id_baum], projected_wids
+
+        # 4. Pipelined F14 forward delivery (seq=1 then seq=2 sharing initial baseline 'etot') succeeds,
+        #    while cross-view F16 conflict returns 409 ROW_STALE exposing current_value without mutating DB
+        st_p1, _ = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "client_id": "view-pipe", "client_save_seq": 1,
+            "deltas": [{
+                "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "der", "column": "WordDestination",
+                "value": "orig-draft", "expected_value": "etot",
+            }],
+        })
+        st_p2, _ = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "client_id": "view-pipe", "client_save_seq": 2,
+            "deltas": [{
+                "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "der", "column": "WordDestination",
+                "value": "newest-draft", "expected_value": "etot",
+            }],
+        })
+        assert st_p1 == 200 and st_p2 == 200
+        assert _step724_http_cold_state(db_path, owner)[0][1]["word_destination"] == "newest-draft"
+
+        st_rec2, pay_rec2 = _get_json(env.port, f"/session/status?zid={owner}&committed=1&client_id=view-pipe")
+        assert st_rec2 == 200 and pay_rec2["data"]["client_last_save_seq"] == 2
+
+        st_f16, pay_f16 = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "client_id": "view-other", "client_save_seq": 1,
+            "deltas": [{
+                "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "der", "column": "WordDestination",
+                "value": "stale-other", "expected_value": "etot",
+            }],
+        })
+        assert st_f16 == 409 and pay_f16.get("error_code") == "ROW_STALE", (st_f16, pay_f16)
+        assert (pay_f16.get("details") or {}).get("current_value") == "newest-draft", pay_f16
+        assert _step724_http_cold_state(db_path, owner)[0][1]["word_destination"] == "newest-draft"
+
+        # 5. Invalid client_save_seq / expected_value types fail with 400 INVALID_PAYLOAD
+        st_bseq, pay_bseq = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de", "client_save_seq": 1, "deltas": [],
+        })
+        assert st_bseq == 400 and pay_bseq.get("error_code") == "INVALID_PAYLOAD"
+        st_bexp, pay_bexp = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "deltas": [{
+                "row_id": 1, "word_id": id_der, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "der", "column": "WordDestination",
+                "value": "x", "expected_value": 123,
+            }],
+        })
+        assert st_bexp == 400 and pay_bexp.get("error_code") == "INVALID_PAYLOAD"

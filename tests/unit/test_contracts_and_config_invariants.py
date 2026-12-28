@@ -5199,3 +5199,76 @@ def test_step723_phase8i_redaction_userinfo_auth_schemes_contract_keys_escaped_j
         _ = bc.redact_sensitive_text(sample)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         assert elapsed_ms < 250.0, (label, elapsed_ms)
+
+
+def test_save_admission_pure_contracts_d1_d2_d8_d10_d11() -> None:
+    """Phase 2A pure contracts: D1 Unicode/roles, D2 selection domain, D8 text, D10 chains/cycles, D11 ordering."""
+    import kardenwort_bundle_contracts as bc
+
+    # 1. D1: Boundary trimming (Unicode White_Space + U+FEFF), NFC non-empty check, display preservation
+    assert bc.trim_boundary_whitespace("\ufeff \u0085Heim\u00a0\ufeff ") == "Heim"
+    assert bc.normalize_lemma_key("\ufeffHeim") == "heim"
+    assert bc.normalize_lemma_key("\u0085Heim") == "heim"
+    assert bc.normalize_lemma_key("U\u0308ber") == bc.normalize_lemma_key("\u00dcber")
+    assert bc.parse_strict_lemma_write_value("\ufeffHeim") == "Heim"
+    assert bc.parse_strict_lemma_write_value("\u0085U\u0308ber\u00a0") == "U\u0308ber"
+    assert bc.parse_strict_lemma_write_value("a") == "a"
+    assert bc.parse_strict_lemma_write_value("z.B.") == "z.B."
+    for bad_lemma in ("", "   ", "\ufeff", "\u0085", "\u00a0", " \ufeff\u0085 ", False, 123, None, {}, []):
+        with pytest.raises(bc.BundleContractError) as exc_info:
+            bc.parse_strict_lemma_write_value(bad_lemma, field_name="WordSource")
+        assert exc_info.value.error_code == "INVALID_PAYLOAD", bad_lemma
+
+    # 2. D2: Closed selection write domain
+    for true_val in (True, 1, "1", "true", " TRUE ", "\ufeff1\u0085"):
+        assert bc.parse_strict_selection_write_value(true_val, field_name="DeskSelected") is True
+    for false_val in (False, 0, "", "0", "false", " FALSE "):
+        assert bc.parse_strict_selection_write_value(false_val, field_name="DeskSelected") is False
+    for bad_sel in ("oops", "yes", "   ", "\ufeff", "\u00a0", 2, -1, 1.0, 0.0, None, [], {}):
+        with pytest.raises(bc.BundleContractError) as exc_info:
+            bc.parse_strict_selection_write_value(bad_sel, field_name="DeskSelected")
+        assert exc_info.value.error_code == "INVALID_PAYLOAD", bad_sel
+
+    # 3. D8: Role resolution and strict text values
+    custom_cols = {"CustomLemma": "lemma", "CustomDest": "word_translation", "CustomSel": "selected"}
+    assert bc.resolve_save_semantic_field("WordSource", custom_cols) == "lemma"
+    assert bc.resolve_save_semantic_field("lemma", custom_cols) == "lemma"
+    assert bc.resolve_save_semantic_field("CustomLemma", custom_cols) == "lemma"
+    assert bc.resolve_save_semantic_field("CustomDest", custom_cols) == "word_destination"
+    assert bc.resolve_save_semantic_field("CustomSel", custom_cols) == "selected"
+    assert bc.resolve_save_semantic_field("WordSource2", custom_cols) == "extra:wordsource2"
+    assert bc.validate_save_delta_value("", field_name="WordDestination") == ""
+    for bad_txt in (False, 0, 1.5, None, [], {}):
+        with pytest.raises(bc.BundleContractError) as exc_info:
+            bc.validate_save_delta_value(bad_txt, field_name="WordDestination")
+        assert exc_info.value.error_code == "INVALID_PAYLOAD", bad_txt
+
+    # 4. D10: Acyclic dependent rename chain ordering and cycle rejection
+    assert bc.order_dependent_lemma_renames([
+        (0, (1, 0), "bei", "der"),
+        (1, (1, 0), "der", "das"),
+    ]) == [1, 0]
+    assert bc.order_dependent_lemma_renames([
+        (0, (1, 0), "der", "das"),
+        (1, (1, 0), "bei", "der"),
+    ]) == [0, 1]
+    assert bc.order_dependent_lemma_renames([
+        (0, (1, 0), "a", "b"),
+        (1, (1, 0), "b", "c"),
+        (2, (1, 0), "c", "d"),
+    ]) == [2, 1, 0]
+    with pytest.raises(bc.BundleContractError) as cyc_exc:
+        bc.order_dependent_lemma_renames([
+            (0, (1, 0), "bei", "der"),
+            (1, (1, 0), "der", "bei"),
+        ])
+    assert cyc_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 5. D11: Optional client_id + client_save_seq validation
+    assert bc.parse_optional_client_save_ordering(None, None) == (None, None)
+    assert bc.parse_optional_client_save_ordering("view-1", None) == ("view-1", None)
+    assert bc.parse_optional_client_save_ordering(" view-1 ", 3) == ("view-1", 3)
+    for bad_pair in ((None, 1), ("", 1), ("   ", 1), (123, 1), ("view-1", 0), ("view-1", True), ("view-1", "1")):
+        with pytest.raises(bc.BundleContractError) as ord_exc:
+            bc.parse_optional_client_save_ordering(*bad_pair)
+        assert ord_exc.value.error_code == "INVALID_PAYLOAD", bad_pair

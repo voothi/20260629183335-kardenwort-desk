@@ -9878,8 +9878,9 @@ def test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip
     ]
     assert res2["fingerprint"] == fp2
 
-    # Chained rename before Delete uses last applicable edit (Heim -> Huette -> Domizil)
-    chain_batch = [
+    # Duplicate same-field rename in one batch fails closed (F8/D8 breaking admission), while
+    # sequential rename + Delete (Heim -> Huette, then Huette -> Domizil + Delete) round-trips cleanly
+    dup_chain_batch = [
         {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
          "column": "WordSource", "value": "Huette"},
         {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
@@ -9887,8 +9888,28 @@ def test_step724_phase3_r3_working_tsv_direct_and_cli_renamed_deletion_roundtrip
         {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
          "column": "_delete", "value": True},
     ]
+    raw_before_dup = tsv_dir.read_bytes()
+    with pytest.raises(StructuredError) as dup_tsv_exc:
+        core_edit_save(
+            tsv_dir, dup_chain_batch, cfg_d, paths_d, fingerprint=fp2, zid="20261227130001", language="de"
+        )
+    assert dup_tsv_exc.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert tsv_dir.read_bytes() == raw_before_dup
+
+    step1_tsv = core_edit_save(
+        tsv_dir,
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+          "column": "WordSource", "value": "Huette"}],
+        cfg_d, paths_d, fingerprint=fp2, zid="20261227130001", language="de",
+    )
+    chain_batch = [
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Huette",
+         "column": "WordSource", "value": "Domizil"},
+        {"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Huette",
+         "column": "_delete", "value": True},
+    ]
     chain_res = core_edit_save(
-        tsv_dir, chain_batch, cfg_d, paths_d, fingerprint=fp2, zid="20261227130001", language="de"
+        tsv_dir, chain_batch, cfg_d, paths_d, fingerprint=step1_tsv["fingerprint"], zid="20261227130001", language="de"
     )
     assert chain_res["deleted_rows"][0]["target_lemma"] == "Domizil"
     chain_undo = core_edit_save(

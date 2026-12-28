@@ -3183,13 +3183,23 @@ def parse_word_id_aliases(delta: Mapping[str, Any]) -> Optional[int]:
     return wid if wid is not None else aid
 
 
+def trim_boundary_whitespace(text: str) -> str:
+    """Trim leading and trailing Unicode White_Space plus U+FEFF (D1)."""
+    prev = None
+    cur = text
+    while cur != prev:
+        prev = cur
+        cur = cur.strip().strip("\ufeff")
+    return cur
+
+
 def parse_optional_target_lemma(raw: Any) -> Optional[str]:
     """Validate optional target_lemma selector strictly as a string and normalize."""
     if raw is None:
         return None
     if not isinstance(raw, str):
         raise BundleContractError("INVALID_PAYLOAD", "Field 'target_lemma' must be a string.")
-    clean = raw.strip().lower()
+    clean = normalize_lemma_key(raw)
     return clean or None
 
 
@@ -3197,7 +3207,7 @@ def normalize_lemma_key(raw: Any) -> str:
     """Return canonical trimmed lowercase NFC lemma key (shared across D1 and D4)."""
     if raw is None:
         return ""
-    return unicodedata.normalize("NFC", str(raw)).strip().lower()
+    return trim_boundary_whitespace(unicodedata.normalize("NFC", str(raw))).lower()
 
 
 def parse_strict_supplied_target_lemma(raw: Any) -> Optional[str]:
@@ -3210,6 +3220,208 @@ def parse_strict_supplied_target_lemma(raw: Any) -> Optional[str]:
     if not clean:
         raise BundleContractError("INVALID_PAYLOAD", "Field 'target_lemma' cannot be blank when supplied.")
     return clean
+
+
+def parse_strict_lemma_write_value(raw: Any, *, field_name: str = "value") -> str:
+    """Validate proposed lemma string on write: non-empty after NFC + Unicode White_Space/U+FEFF trim."""
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string.")
+    trimmed = trim_boundary_whitespace(raw)
+    if not trim_boundary_whitespace(unicodedata.normalize("NFC", raw)):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' cannot be empty or whitespace-only.")
+    return trimmed
+
+
+_STRICT_SELECTION_TRUE_TOKENS = frozenset({"1", "true"})
+_STRICT_SELECTION_FALSE_TOKENS = frozenset({"0", "false"})
+
+
+def _parse_strict_selection_text(raw: str, field_name: str) -> bool:
+    if raw == "":
+        return False
+    token = trim_boundary_whitespace(raw).lower()
+    if token in _STRICT_SELECTION_TRUE_TOKENS:
+        return True
+    if token in _STRICT_SELECTION_FALSE_TOKENS:
+        return False
+    raise BundleContractError("INVALID_PAYLOAD", f"Selection field '{field_name}' has an unsupported value.")
+
+
+def parse_strict_selection_write_value(raw: Any, *, field_name: str = "value") -> bool:
+    """Validate explicit selection write against the closed D2 value domain."""
+    if type(raw) is bool:
+        return raw
+    if type(raw) is int and raw in (0, 1):
+        return bool(raw)
+    if isinstance(raw, str):
+        return _parse_strict_selection_text(raw, field_name)
+    raise BundleContractError("INVALID_PAYLOAD", f"Selection field '{field_name}' has an unsupported type.")
+
+
+def parse_strict_text_write_value(raw: Any, *, field_name: str = "value") -> str:
+    """Require an exact string value for ordinary text edits (allowing empty-string clears)."""
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a string.")
+    return raw
+
+
+_SAVE_FIELD_ALIAS_MAP: Dict[str, str] = {
+    "quotation": "quotation",
+    "wordsource": "lemma",
+    "lemma": "lemma",
+    "wordsourceinflectedform": "inflected_form",
+    "inflectedform": "inflected_form",
+    "worddestination": "word_destination",
+    "worddestinationinflectedform": "word_destination_inflected",
+    "worddestinationinflected": "word_destination_inflected",
+    "wordsourcemorphologyai": "morphology",
+    "morphology": "morphology",
+    "wordsourceipa": "ipa",
+    "ipa": "ipa",
+    "deskselected": "selected",
+    "selected": "selected",
+    "leitnerbox": "leitner_box",
+    "leitnerdue": "leitner_due",
+    "deck": "deck",
+    "classificationoxford": "classification_oxford",
+    "classificationgoethe": "classification_goethe",
+    "wordsourcepos": "pos",
+    "pos": "pos",
+    "wordsourcegender": "gender",
+    "gender": "gender",
+}
+
+_DESK_ROLE_TO_SAVE_FIELD: Dict[str, str] = {
+    "lemma": "lemma",
+    "quotation": "quotation",
+    "inflected": "inflected_form",
+    "word_translation": "word_destination",
+    "word_destination_inflected": "word_destination_inflected",
+    "morphology": "morphology",
+    "ipa": "ipa",
+    "pos": "pos",
+    "gender": "gender",
+    "selected": "selected",
+    "deck": "deck",
+    "oxford": "classification_oxford",
+    "goethe": "classification_goethe",
+}
+
+
+def _resolve_desk_column_role(norm_col: str, desk_columns: Optional[Mapping[str, str]]) -> Optional[str]:
+    if not desk_columns:
+        return None
+    for field, role in desk_columns.items():
+        if field and str(field).strip().lower().replace("_", "") == norm_col:
+            mapped = _DESK_ROLE_TO_SAVE_FIELD.get(str(role or "").strip().lower())
+            if mapped:
+                return mapped
+    return None
+
+
+def resolve_save_semantic_field(col_name: str, desk_columns: Optional[Mapping[str, str]] = None) -> str:
+    """Resolve an edit column name or configured alias to its canonical semantic field."""
+    clean = str(col_name or "").strip().lower()
+    norm = clean.replace("_", "")
+    mapped = _resolve_desk_column_role(norm, desk_columns)
+    if mapped:
+        return mapped
+    alias = _SAVE_FIELD_ALIAS_MAP.get(norm)
+    if alias:
+        return alias
+    return f"extra:{clean}"
+
+
+def validate_save_delta_value(
+    raw_value: Any,
+    *,
+    field_name: str,
+    is_selection: bool = False,
+    is_lemma: bool = False,
+) -> Any:
+    """Shared pure Save write validator across SQLite and working TSV (D1, D2, D3, D8)."""
+    if is_selection:
+        return parse_strict_selection_write_value(raw_value, field_name=field_name)
+    if is_lemma:
+        return parse_strict_lemma_write_value(raw_value, field_name=field_name)
+    return parse_strict_text_write_value(raw_value, field_name=field_name)
+
+
+def _parse_client_id_str(raw: Any) -> str:
+    if not isinstance(raw, str):
+        raise BundleContractError("INVALID_PAYLOAD", "Field 'client_id' must be a non-empty string.")
+    clean = raw.strip()
+    if not clean or len(clean) > 128:
+        raise BundleContractError("INVALID_PAYLOAD", "Field 'client_id' must be a non-empty string.")
+    return clean
+
+
+def _parse_strict_positive_int_only(raw: Any, *, field_name: str) -> Optional[int]:
+    if raw is None:
+        return None
+    if type(raw) is not int or raw < 1 or raw > _MAX_SELECTOR_INT:
+        raise BundleContractError("INVALID_PAYLOAD", f"Field '{field_name}' must be a positive integer.")
+    return raw
+
+
+def parse_optional_client_save_ordering(
+    raw_client_id: Any,
+    raw_client_save_seq: Any,
+) -> Tuple[Optional[str], Optional[int]]:
+    """Validate optional F14 same-view ordering metadata (client_id + client_save_seq)."""
+    if raw_client_id is None:
+        if raw_client_save_seq is not None:
+            raise BundleContractError("INVALID_PAYLOAD", "Field 'client_save_seq' requires 'client_id'.")
+        return None, None
+    client_id = _parse_client_id_str(raw_client_id)
+    seq = _parse_strict_positive_int_only(raw_client_save_seq, field_name="client_save_seq")
+    return client_id, seq
+
+
+def _build_rename_dependency_graph(
+    moves: Sequence[Tuple[int, Tuple[int, int], str, str]],
+) -> Tuple[Dict[int, List[int]], Dict[int, int]]:
+    releaser_by_key: Dict[Tuple[int, int, str], int] = {}
+    edges: Dict[int, List[int]] = {}
+    in_degree: Dict[int, int] = {}
+    for pos, (_slot, coord, old_norm, _new_norm) in enumerate(moves):
+        releaser_by_key[(coord[0], coord[1], old_norm)] = pos
+        edges[pos] = []
+        in_degree[pos] = 0
+    for pos, (_slot, coord, _old_norm, new_norm) in enumerate(moves):
+        releaser = releaser_by_key.get((coord[0], coord[1], new_norm))
+        if releaser is not None and releaser != pos:
+            edges[releaser].append(pos)
+            in_degree[pos] += 1
+    return edges, in_degree
+
+
+def _topo_sort_rename_graph(edges: Mapping[int, Sequence[int]], in_degree: Dict[int, int]) -> List[int]:
+    ready = [pos for pos, deg in in_degree.items() if deg == 0]
+    ordered: List[int] = []
+    while ready:
+        ready.sort()
+        cur = ready.pop(0)
+        ordered.append(cur)
+        for nxt in edges[cur]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                ready.append(nxt)
+    return ordered
+
+
+def order_dependent_lemma_renames(
+    moves: Sequence[Tuple[int, Tuple[int, int], str, str]],
+) -> List[int]:
+    """Return dependency-safe index order for acyclic lemma renames; reject cycles with INVALID_PAYLOAD."""
+    edges, in_degree = _build_rename_dependency_graph(moves)
+    ordered = _topo_sort_rename_graph(edges, in_degree)
+    if len(ordered) != len(moves):
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            "Cyclic lemma rename swap cannot be applied in one Save batch without temporary identities.",
+        )
+    return ordered
 
 
 def parse_strict_bool_flag(raw: Any, *, field_name: str) -> bool:

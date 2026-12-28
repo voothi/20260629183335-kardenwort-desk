@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "0ec71f4+20261228054456-phase1d",
-  "total_collected": 984,
+  "reviewed_revision": "28a34c5+20261228054456-phase2a",
+  "total_collected": 986,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -1144,6 +1144,9 @@
       "integration"
     ],
     "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded": [
+      "integration"
+    ],
+    "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14": [
       "integration"
     ],
     "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision": [
@@ -2453,6 +2456,9 @@
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]": [
       "parametrize",
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11": [
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence": [
@@ -3765,6 +3771,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -4111,6 +4118,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -4675,6 +4683,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -5068,6 +5077,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -5692,6 +5702,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -6137,6 +6148,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -6731,6 +6743,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -7322,6 +7335,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -7669,6 +7683,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -8295,6 +8310,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -8725,6 +8741,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -9119,6 +9136,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -9680,6 +9698,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -10074,6 +10093,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -10747,6 +10767,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -11140,6 +11161,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
@@ -11766,6 +11788,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_phase5_f6_producer_and_update_js_typed_unique_evidence_negative_controls",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -12114,6 +12137,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[MULTI]",
