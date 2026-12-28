@@ -186,15 +186,16 @@
         });
     }
 
-    function recordOccurrenceCandidate(map, key, id, lemma) {
+    function recordOccurrenceCandidate(map, key, id, lemma, wordId) {
         var strId = String(id);
         var normLemma = String(lemma || '').trim().toLowerCase();
+        var strWid = (wordId !== undefined && wordId !== null && String(wordId) !== '') ? String(wordId) : '';
         if (!Object.prototype.hasOwnProperty.call(map, key)) map[key] = [];
         var list = map[key];
         for (var i = 0; i < list.length; i++) {
             if (list[i].id === strId) return;
         }
-        list.push({ id: strId, lemma: normLemma });
+        list.push({ id: strId, lemma: normLemma, wordId: strWid });
     }
 
     function occurrenceRowIds(cards) {
@@ -203,7 +204,7 @@
             if (!(Number(card.sentence_idx) > 0)) return;
             (card.words || []).forEach(function(word) {
                 var key = String(card.sentence_idx) + ':' + String(word.token_order);
-                recordOccurrenceCandidate(result, key, word.row_id, word.lemma);
+                recordOccurrenceCandidate(result, key, word.row_id, word.lemma, word.word_id);
             });
         });
         return result;
@@ -214,13 +215,14 @@
         if (typeof document === 'undefined' || !document.querySelectorAll) return result;
         var trs = document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
         Array.prototype.forEach.call(trs, function(tr) {
+            if (tr.getAttribute('data-deleted') === 'true') return;
             var sIdx = tr.getAttribute('data-sentence-idx');
             var tOrd = tr.getAttribute('data-token-order');
             var rId = tr.getAttribute('data-row-id');
             if (Number(sIdx) > 0 && tOrd !== null && tOrd !== '' && rId !== null && rId !== '') {
                 var lemCell = tr.querySelector('td.col-lemma, td[data-col="WordSource"]');
                 var lemText = lemCell ? lemCell.textContent : '';
-                recordOccurrenceCandidate(result, String(sIdx) + ':' + String(tOrd), rId, lemText);
+                recordOccurrenceCandidate(result, String(sIdx) + ':' + String(tOrd), rId, lemText, tr.getAttribute('data-word-id'));
             }
         });
         return result;
@@ -231,31 +233,8 @@
         return fallbackIdentities || {};
     }
 
-    function candidateMatchesDeltaId(candidates, candidateId) {
-        if (candidateId === undefined || candidateId === null || String(candidateId) === '') return null;
-        var strId = String(candidateId);
-        for (var i = 0; i < candidates.length; i++) {
-            if (candidates[i].id === strId) return strId;
-        }
-        return null;
-    }
-
     function resolveOccurrenceDeltaTarget(candidates, id, delta, coordKey) {
-        if (!Array.isArray(candidates) || !candidates.length) return String(id);
-        if (candidates.length === 1) return candidates[0].id;
-        var explicitId = delta && delta.row_id;
-        var matchedId = candidateMatchesDeltaId(candidates, explicitId) || candidateMatchesDeltaId(candidates, id);
-        if (matchedId !== null) return matchedId;
-        var rawLemma = delta ? (delta.target_lemma || delta.lemma) : '';
-        var deltaLemma = rawLemma ? String(rawLemma).trim().toLowerCase() : '';
-        if (deltaLemma) {
-            var byLemma = candidates.filter(function(c) { return c.lemma === deltaLemma; });
-            if (byLemma.length === 1) return byLemma[0].id;
-        }
-        var keyLabel = coordKey || ((delta && delta.sentence_idx !== undefined && delta.token_order !== undefined)
-            ? (String(delta.sentence_idx) + ':' + String(delta.token_order))
-            : String(id));
-        throw new Error('Ambiguous occurrence delta for shared coordinate: ' + keyLabel);
+        return window.RewordOperation.resolveDeltaTarget(candidates, id, delta, coordKey);
     }
     window.resolveOccurrenceDeltaTarget = resolveOccurrenceDeltaTarget;
 
@@ -298,12 +277,14 @@
 
     /** Build one ephemeral DOM index for an incoming projection, never across rebinds. */
     function indexProjectionRows() {
-        var index = {byRow: Object.create(null), byToken: Object.create(null),
+        var index = {byRow: Object.create(null), byWordId: Object.create(null), byToken: Object.create(null),
             byOccurrence: Object.create(null), byComposite: Object.create(null), byGroup: Object.create(null)};
         var rows = document.querySelectorAll('tr[data-row-id], tr[data-token-order], tr[data-all-row-ids]');
         Array.prototype.forEach.call(rows, function(row) {
             var id = row.getAttribute('data-row-id');
             if (id !== null) firstProjectionRow(index.byRow, id, row);
+            var wid = row.getAttribute('data-word-id');
+            if (wid !== null && wid !== '') firstProjectionRow(index.byWordId, wid, row);
             var token = row.getAttribute('data-token-order');
             if (token !== null) {
                 firstProjectionRow(index.byToken, token, row);
@@ -323,6 +304,7 @@
 
     /** @param {Record<string, any>} index @param {number|string} rowId @param {VocabularyRow} data */
     function resolveProjectionRow(index, rowId, data) {
+        if (data && data.word_id != null && index.byWordId[String(data.word_id)]) return index.byWordId[String(data.word_id)];
         var resolvedId = (data && data.row_id != null && String(data.row_id) !== '') ? String(data.row_id) : (rowId != null && String(rowId) !== '' ? String(rowId) : null);
         var row = null;
         if (data.token_order != null && String(data.token_order) !== '') {
@@ -621,16 +603,18 @@
         return requireSelectionMembership().verbatimLemmaKey(raw);
     }
 
-    function addExportTarget(list, seen, sentenceIdx, tokenOrder, targetLemma) {
+    function addExportTarget(list, seen, sentenceIdx, tokenOrder, targetLemma, wordId) {
         if (!/^[0-9]+$/.test(String(sentenceIdx)) || Number(sentenceIdx) < 1) return;
         if (!/^[0-9]+$/.test(String(tokenOrder))) return;
         var sNum = Number(sentenceIdx), tNum = Number(tokenOrder);
         var normLemma = normalizeExportTargetLemma(targetLemma);
-        var key = sNum + ':' + tNum + ':' + normLemma;
+        var wNum = (wordId !== undefined && wordId !== null && /^[1-9][0-9]*$/.test(String(wordId))) ? Number(wordId) : null;
+        var key = sNum + ':' + tNum + ':' + normLemma + (wNum !== null ? ':w' + wNum : '');
         if (seen[key]) return;
         seen[key] = true;
         var entry = { sentence_idx: sNum, token_order: tNum };
         if (normLemma) entry.target_lemma = normLemma;
+        if (wNum !== null) entry.word_id = wNum;
         list.push(entry);
     }
 
@@ -653,7 +637,8 @@
             seen,
             el.getAttribute('data-sentence-idx'),
             el.getAttribute('data-token-order'),
-            rowFallbackTargetLemma(el)
+            rowFallbackTargetLemma(el),
+            el.getAttribute('data-word-id')
         );
         return out;
     }
@@ -662,16 +647,20 @@
         var targets = [], seen = {};
         Array.prototype.forEach.call(document.querySelectorAll('.kw-tag-checkbox:checked'), function (cb) {
             var tr = cb.closest ? cb.closest('tr') : (cb.parentElement ? cb.parentElement.parentElement : null);
-            rowOccurrenceTargets(tr, cb).forEach(function (t) {
-                addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma);
+            var list = rowOccurrenceTargets(tr, cb);
+            var fbWid = (list.length === 1 && tr) ? tr.getAttribute('data-word-id') : null;
+            list.forEach(function (t) {
+                addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma, t.word_id != null ? t.word_id : fbWid);
             });
         });
         if (!targets.length) {
             Array.prototype.forEach.call(
                 document.querySelectorAll('#lemma-table tbody tr.kw-row-selected, #lemma-table tbody tr.selected, #lemma-table tbody tr[data-selected="1"]'),
                 function (tr) {
-                    rowOccurrenceTargets(tr, null).forEach(function (t) {
-                        addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma);
+                    var list = rowOccurrenceTargets(tr, null);
+                    var fbWid = list.length === 1 ? tr.getAttribute('data-word-id') : null;
+                    list.forEach(function (t) {
+                        addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma, t.word_id != null ? t.word_id : fbWid);
                     });
                 }
             );
@@ -3100,10 +3089,14 @@
                     var deltasByOccurrence = {};
                     var deltasByComposite = {};
                     var deltasByRowId = {};
+                    var deltasByWordId = {};
                     for (var rk in rowsData) {
                         if (rowsData.hasOwnProperty(rk)) {
                             var d = rowsData[rk];
                             if (d) {
+                                if (d.word_id !== undefined && d.word_id !== null && String(d.word_id) !== "") {
+                                    deltasByWordId[String(d.word_id)] = d;
+                                }
                                 if (Number(d.sentence_idx) > 0 && d.token_order !== undefined) {
                                     var dOccKey = String(d.sentence_idx) + ':' + String(d.token_order);
                                     if (!Object.prototype.hasOwnProperty.call(deltasByOccurrence, dOccKey)) {
@@ -3149,8 +3142,8 @@
                             }
                             for (var ww = 0; ww < cardWords.length; ww++) {
                                 var cw = cardWords[ww];
-                                var matchingDelta = null;
-                                if (Number(cw.sentence_idx) > 0) {
+                                var matchingDelta = (cw.word_id !== undefined && cw.word_id !== null && deltasByWordId[String(cw.word_id)]) || null;
+                                if (!matchingDelta && Number(cw.sentence_idx) > 0) {
                                     var cwOccKey = String(cw.sentence_idx) + ':' + String(cw.token_order);
                                     matchingDelta = deltasByComposite[cwOccKey + ':' + String(cw.row_id)] || null;
                                     if (!matchingDelta) {
@@ -3165,7 +3158,7 @@
                                             if (lemMatches.length === 1) matchingDelta = lemMatches[0];
                                         }
                                     }
-                                } else {
+                                } else if (!matchingDelta) {
                                     matchingDelta = deltasByRowId[String(cw.row_id)] || null;
                                 }
                                 var legacyDelta = deltasByRowId[String(cw.row_id)];
@@ -9786,9 +9779,10 @@
             var title = window.ActionFeedback.title(rewordBaseTitle,primary,currentActionFeedback());
             if (document.title !== title) document.title = title;
         };
+        var rewordPreflightBusy = false;
         function projectRewordButton(state) {
             var button = document.getElementById('kw-btn-reword');
-            var busy = window.RewordOperation.busy(state);
+            var busy = rewordPreflightBusy || window.RewordOperation.busy(state);
             if (button) {
                 button.disabled = busy || isServerDisabled() || !!(window.__CONFIG__ && window.__CONFIG__.read_only_preview);
                 var label = busy ? 'Rewording...' : 'Re-word';
@@ -9927,9 +9921,12 @@
         }
 
         function rowRetryPayload(sessionZid, rowId, row) {
+            if (row && row.getAttribute('data-deleted') === 'true') throw new Error('Cannot retry a deleted row');
             var targets = getLookupRowTargets(row);
-            if (targets.length) return {session_zid: sessionZid, language: getSessionLang(),
-                target_lang: getSessionTargetLang(), target_coordinates: targets};
+            if (targets.length) {
+                return {session_zid: sessionZid, language: getSessionLang(), target_lang: getSessionTargetLang(),
+                    target_coordinates: window.RewordOperation.buildRetryTargets(targets, readRowWordId(row), readRowTargetLemma(row))};
+            }
             if (SESSION_ZID) throw new Error('Retry requires an occurrence identity');
             var payload = {session_zid: sessionZid, row_ids: [parseInt(String(rowId), 10)]};
             var token = row && row.getAttribute('data-token-order');
@@ -9974,11 +9971,15 @@
             }
             var transCell = null;
             var cellDiv = null;
+            var prevText = '';
             if (tr) {
                 var cell = tr.querySelector('td.col-translation, td[data-col="WordDestination"], td[data-col="word_translation"]');
                 if (cell) {
                     transCell = cell;
                     cellDiv = (cell.querySelector('.scrollable-cell')) || cell;
+                    if (cellDiv && !cellDiv.querySelector('.skeleton-loader')) {
+                        prevText = cellDiv.textContent || '';
+                    }
                 }
             }
             if (btnElement) {
@@ -10023,6 +10024,7 @@
                 return readRetryResponse(res);
             })
             .then(function(resObj) {
+                if (getSessionZid() !== curZid) return;
                 var data = (resObj && resObj.data) ? resObj.data : resObj;
                 if (data && data.rows && window.receiveUpdate) {
                     window.receiveUpdate(data);
@@ -10039,7 +10041,7 @@
             })
             .catch(function(err) {
                 if (cellDiv) {
-                    cellDiv.innerHTML = '';
+                    cellDiv.textContent = prevText;
                     cellDiv.removeAttribute('title');
                     cellDiv.removeAttribute('data-orig-title');
                 }
@@ -10047,7 +10049,7 @@
                     transCell.removeAttribute('title');
                     transCell.removeAttribute('data-provenance');
                     transCell.removeAttribute('data-orig-title');
-                    transCell.setAttribute('data-orig-html', '');
+                    transCell.setAttribute('data-orig-html', prevText ? escapeHtml(prevText) : '');
                 }
                 if (typeof window.showToast === 'function') {
                     window.showToast("Retry failed: " + formatErrorWithTrace(err,'Operation failed'), "error");
@@ -10920,6 +10922,9 @@
                         ? String(target.target_lemma).trim()
                         : ((target && target.lemma !== undefined && target.lemma !== null) ? String(target.lemma).trim() : '');
                     if (targetLemma) coord.target_lemma = targetLemma;
+                    if (target && Number.isInteger(Number(target.word_id)) && Number(target.word_id) >= 1) {
+                        coord.word_id = Number(target.word_id);
+                    }
                     return coord;
                 })};
             var captured = {session: origin.session, scope: 0, count: targets.length,
@@ -11068,7 +11073,7 @@
             client:'retext-' + Date.now() + '-' + Math.random().toString(36).slice(2),
             capture:captureRetext,current:currentOperation,project:projectRetext,
             save:function() { return window.flushPendingSaves(); },send:sendRetext,apply:applyRetext,
-            read:function(origin) { return readSessionStatus(origin.session,{method:'GET',committed:true}); },
+            read:function(origin) { statusRead = null; return readSessionStatus(origin.session,{method:'GET',committed:true}); },
             recovery:retextRecovery,error:safeOperationError,
             notify:function(message,kind) { window.showToast(message,kind); },
             // Non-fatal observer: RetextOperation already projects visible failure banner/toast before invoking observe.
@@ -11101,184 +11106,173 @@
             }
         };
 
-        function captureRewordManifest() {
+        function collectDeletedRowSet() {
+            var deleted = Object.create(null);
+            Object.keys(acknowledgedValues || {}).forEach(function(key) {
+                var entry = acknowledgedValues[key];
+                if (entry && entry.delta && entry.delta.column === '_delete' && (entry.value === true || entry.current === true)) {
+                    deleted[String(entry.delta.row_id)] = true;
+                }
+            });
+            document.querySelectorAll('#lemma-table tr[data-deleted="true"]').forEach(function(tr) {
+                var id = tr.getAttribute('data-row-id');
+                if (id !== null && id !== '') deleted[String(id)] = true;
+            });
+            return deleted;
+        }
+        function buildSurvivingManifestMap() {
+            var allIds = [], deleted = collectDeletedRowSet();
+            var cards = window.WorkspaceTabs && window.WorkspaceTabs.getCards ? window.WorkspaceTabs.getCards() : [];
+            cards.forEach(function(card) {
+                if (Number(card.sentence_idx) > 0) (card.words || []).forEach(function(w) { allIds.push(w.row_id); });
+            });
+            if (!allIds.length) {
+                document.querySelectorAll('#lemma-table tbody tr[data-row-id]').forEach(function(tr) {
+                    allIds.push(tr.getAttribute('data-row-id'));
+                });
+            }
+            return {deleted: deleted, map: window.RewordOperation.survivingManifestMap(allIds, deleted)};
+        }
+        function captureRewordManifest(manifestMap) {
             var manifest = Object.create(null);
             var rows = (window.AppState && window.AppState.rows) || {};
             Object.keys(rows).forEach(function(key) {
                 manifest[key] = {token_order: rows[key].token_order, sentence_idx: rows[key].sentence_idx};
             });
             document.querySelectorAll('#lemma-table tr[data-row-id]').forEach(function(row) {
-                if (Number(row.dataset.sentenceIdx) > 0) {
-                    manifest[row.dataset.rowId] = {token_order: row.dataset.tokenOrder, sentence_idx: row.dataset.sentenceIdx};
+                if (row.getAttribute('data-deleted') === 'true' || !(Number(row.dataset.sentenceIdx) > 0)) return;
+                var info = {token_order: row.dataset.tokenOrder, sentence_idx: row.dataset.sentenceIdx};
+                manifest[row.dataset.rowId] = info;
+                if (manifestMap && Object.prototype.hasOwnProperty.call(manifestMap, row.dataset.rowId)) {
+                    manifest[String(manifestMap[row.dataset.rowId])] = info;
                 }
             });
             return manifest;
         }
-        window.onRewordClick = function() {
-            if (isServerDisabled()) {
-                window.showToast("Action unavailable: server interaction is disabled", "warning");
-                return;
-            }
-            if (window.commitActiveEdit) window.commitActiveEdit();
-            // A status response begun before this mutation cannot describe its result.
-            statusRead = null;
-            var rows = [];
-            var tokenOrders = [];
-            var targetCoordinates = [];
-
-            var tableSelectedRows = [];
-            if (typeof tableRows !== 'undefined' && tableRows) {
-                for (var i = 0; i < tableRows.length; i++) {
-                    var tr = tableRows[i];
-                    var trId = String(tr.getAttribute('data-row-id'));
-                    var isTrSel = tr.classList.contains('selected') || tr.classList.contains('kw-row-selected') || tr.getAttribute('data-selected') === '1' || (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(trId));
-                    if (isTrSel && tr.getAttribute('data-deleted') !== 'true') {
-                        var grp = getRowGroupIds(tr);
-                        for (var p = 0; p < grp.length; p++) {
-                            var pInt = parseInt(String(grp[p]), 10);
-                            if (!isNaN(pInt) && tableSelectedRows.indexOf(pInt) === -1) tableSelectedRows.push(pInt);
-                        }
-                    }
+        function resolveWordIdForRowId(rowId) {
+            var tr = document.querySelector('#lemma-table tr[data-row-id="' + rowId + '"]');
+            if (tr) return readRowWordId(tr);
+            var cards = window.WorkspaceTabs && window.WorkspaceTabs.getCards ? window.WorkspaceTabs.getCards() : [];
+            for (var c = 0; c < cards.length; c++) {
+                var words = cards[c].words || [];
+                for (var w = 0; w < words.length; w++) {
+                    if (String(words[w].row_id) === String(rowId) && words[w].word_id != null) return Number(words[w].word_id);
                 }
             }
-            if (tableSelectedRows.length === 0) {
-                var selArr = (typeof getSelectedRowsArray === 'function') ? getSelectedRowsArray() : [];
-                for (var s = 0; s < selArr.length; s++) {
-                    var sInt = parseInt(String(selArr[s]), 10);
-                    if (!isNaN(sInt) && tableSelectedRows.indexOf(sInt) === -1) tableSelectedRows.push(sInt);
-                }
-            }
-
-            var visibleActiveTokens = getVisibleActiveTokenSelections();
-            var hasActiveTokens = visibleActiveTokens.length > 0;
-            var activeTokenRows = [];
-            var activeHasMatchingSelection = false;
-            if (hasActiveTokens) {
-                for (var a = 0; a < visibleActiveTokens.length; a++) {
-                    var item = visibleActiveTokens[a];
-                    var itemRowIds = (item.atomic_row_ids && item.atomic_row_ids.length > 0)
-                        ? item.atomic_row_ids
-                        : ((item.row_ids && item.row_ids.length > 0)
-                            ? item.row_ids
-                            : ((item.atomic_id !== undefined && item.atomic_id !== null) ? [item.atomic_id] : []));
-                    if (itemRowIds.length === 0 && item.visual_idx !== undefined && item.visual_idx !== null) {
-                        var td = findTokenDataByVisualIdx(Number(item.visual_idx));
-                        itemRowIds = td ? (td.atomic_row_ids || td.row_ids || []) : [];
-                    }
-                    for (var rIdx = 0; rIdx < itemRowIds.length; rIdx++) {
-                        var rInt = parseInt(String(itemRowIds[rIdx]), 10);
-                        if (!isNaN(rInt)) {
-                            if (activeTokenRows.indexOf(rInt) === -1) activeTokenRows.push(rInt);
-                            if (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(String(rInt))) {
-                                activeHasMatchingSelection = true;
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (hasActiveTokens && activeTokenRows.length > 0 && activeHasMatchingSelection) {
-                // 1. Token-scoped (targeted) selection
-                for (var a = 0; a < visibleActiveTokens.length; a++) {
-                    var item = visibleActiveTokens[a];
+            return null;
+        }
+        function captureRewordState() {
+            var origin = operationOrigin(), surv = buildSurvivingManifestMap();
+            var visibleActive = getVisibleActiveTokenSelections(), activeRows = [], hasActiveMatch = false;
+            visibleActive.forEach(function(item) {
+                exportTokenItemIds(item).forEach(function(rId) {
+                    var rInt = parseInt(String(rId), 10);
+                    if (isNaN(rInt) || surv.deleted[String(rInt)]) return;
+                    if (activeRows.indexOf(rInt) === -1) activeRows.push(rInt);
+                    if (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(String(rInt))) hasActiveMatch = true;
+                });
+            });
+            var rows = [], tokenOrders = [], targetCoords = [], ownerItems = [], mode = 'row', error = '';
+            if (visibleActive.length > 0 && activeRows.length > 0 && hasActiveMatch) {
+                mode = 'token';
+                visibleActive.forEach(function(item) {
+                    var itemIds = exportTokenItemIds(item).filter(function(id) { return !surv.deleted[String(id)]; });
+                    var singleWid = itemIds.length === 1 ? resolveWordIdForRowId(itemIds[0]) : null;
                     if (item.visual_idx !== undefined && item.visual_idx !== null) {
-                        targetCoordinates.push({
-                            visual_idx: item.visual_idx,
-                            sentence_idx: item.sentence_idx,
-                            token_order: item.token_order,
-                            atomic_id: item.atomic_id,
-                            lemma: item.lemma
-                        });
+                        var coord = {visual_idx: item.visual_idx, sentence_idx: item.sentence_idx,
+                            token_order: item.token_order, atomic_id: item.atomic_id, lemma: item.lemma};
+                        if (singleWid !== null) coord.word_id = singleWid;
+                        targetCoords.push(coord);
+                        ownerItems.push(Object.assign({row_id: itemIds[0]}, coord));
                     }
-                    if (item.token_order !== undefined && item.token_order !== null && String(item.token_order).trim() !== '') {
-                        if (tokenOrders.indexOf(item.token_order) === -1) {
-                            tokenOrders.push(item.token_order);
-                        }
-                    }
-                }
-                rows = activeTokenRows;
+                    appendExportTokenOrder(tokenOrders, item);
+                });
+                rows = window.RewordOperation.remapRowIds(activeRows, surv.map);
             } else {
-                // 2. Row-scoped selection (from #lemma-table directly): unroll data-all-row-ids
-                if (typeof tableRows !== 'undefined' && tableRows) {
-                    for (var i = 0; i < tableRows.length; i++) {
-                        var tr = tableRows[i];
-                        var trId = String(tr.getAttribute('data-row-id'));
-                        var isTrSel = tr.classList.contains('selected') || tr.classList.contains('kw-row-selected') || tr.getAttribute('data-selected') === '1' || (typeof selectedRowIdsMap !== 'undefined' && selectedRowIdsMap.hasOwnProperty(trId));
-                        if (isTrSel && tr.getAttribute('data-deleted') !== 'true') {
-                            if (isLookupMode()) {
-                                var rowTargets = getLookupRowTargets(tr);
-                                if (!rowTargets.length) {
-                                    window.showToast('Re-word unavailable: missing occurrence identity', 'error');
-                                    return;
-                                }
-                                rowTargets.forEach(function(target) {
-                                    var exists = targetCoordinates.some(function(current) {
-                                        return current.sentence_idx === target.sentence_idx && current.token_order === target.token_order;
-                                    });
-                                    if (!exists) targetCoordinates.push(target);
-                                });
-                            }
-                            var grp = getRowGroupIds(tr);
-                            for (var p = 0; p < grp.length; p++) {
-                                var pInt = parseInt(String(grp[p]), 10);
-                                if (!isNaN(pInt) && rows.indexOf(pInt) === -1) rows.push(pInt);
-                            }
-                        }
-                    }
+                var seenCoord = Object.create(null), rawRows = [];
+                var trList = (typeof tableRows !== 'undefined' && tableRows) ? tableRows : document.querySelectorAll('#lemma-table tbody tr[data-row-id]');
+                Array.prototype.forEach.call(trList, function(tr) {
+                    if (error || !isExportRowSelected(tr) || surv.deleted[String(tr.getAttribute('data-row-id'))]) return;
+                    var rowTargets = isLookupMode() ? getLookupRowTargets(tr) : rowOccurrenceTargets(tr, null);
+                    if (isLookupMode() && !rowTargets.length) { error = 'Re-word unavailable: missing occurrence identity'; return; }
+                    var rowWid = rowTargets.length === 1 ? readRowWordId(tr) : null;
+                    var rowLem = rowTargets.length === 1 ? readRowTargetLemma(tr) : '';
+                    rowTargets.forEach(function(t) {
+                        var tLem = (t.target_lemma && String(t.target_lemma).trim()) || rowLem;
+                        var tWid = t.word_id != null ? Number(t.word_id) : rowWid;
+                        addExportTarget(targetCoords, seenCoord, t.sentence_idx, t.token_order, tLem, tWid);
+                        ownerItems.push({sentence_idx: t.sentence_idx, token_order: t.token_order,
+                            target_lemma: tLem, word_id: tWid, row_id: tr.getAttribute('data-row-id')});
+                    });
+                    getRowGroupIds(tr).forEach(function(id) {
+                        var pInt = parseInt(String(id), 10);
+                        if (!isNaN(pInt) && !surv.deleted[String(pInt)] && rawRows.indexOf(pInt) === -1) rawRows.push(pInt);
+                    });
+                });
+                if (!rawRows.length) {
+                    getSelectedRowsArray().forEach(function(id) {
+                        var sInt = parseInt(String(id), 10);
+                        if (!isNaN(sInt) && !surv.deleted[String(sInt)] && rawRows.indexOf(sInt) === -1) rawRows.push(sInt);
+                    });
                 }
-                if (rows.length === 0) {
-                    rows = getSelectedRowsArray();
-                }
+                if (!ownerItems.length) rawRows.forEach(function(id) { ownerItems.push({row_id: id}); });
+                rows = window.RewordOperation.remapRowIds(rawRows, surv.map);
                 tokenOrders = (typeof getSelectedTokenOrdersArray === 'function') ? getSelectedTokenOrdersArray() : [];
             }
-            if (!rows.length && !tokenOrders.length) {
-                window.showToast("Please select rows to re-word.", "warning");
-                return;
-            }
-            if (typeof fetch === 'undefined') {
-                window.showToast("Reword unavailable in this environment.", "warning");
-                return;
-            }
-            var sZid = getSessionZid();
-            if (!sZid) {
-                window.showToast("Session ZID missing.", "error");
-                return;
-            }
-            var sLang = getSessionLang();
-            if (!sLang) {
-                window.showToast("Session language missing.", "error");
-                return;
-            }
+            return {session: origin.session, mount: origin.mount, language: origin.language, scope: origin.scope,
+                mode: mode, signature: window.RewordOperation.ownerSignature(ownerItems), rows: rows,
+                tokenOrders: tokenOrders, targetCoordinates: targetCoords, manifestMap: surv.map, error: error};
+        }
+        function dispatchCapturedReword(state) {
+            statusRead = null;
+            var headers = {'Content-Type': 'application/json'};
             var tok = getApiToken();
-            var headers = { 'Content-Type': 'application/json' };
             if (tok) headers['X-API-Token'] = tok;
-            var actCard = (window.WorkspaceTabs && typeof window.WorkspaceTabs.getActiveCard === 'function')
-                ? window.WorkspaceTabs.getActiveCard()
-                : null;
-            var curSentIdx = (actCard && actCard.sentence_idx !== undefined && actCard.sentence_idx !== null)
-                ? actCard.sentence_idx
-                : 0;
-            var bodyPayload = {
-                session_zid: sZid,
-                row_ids: rows,
-                token_orders: tokenOrders,
-                language: getSessionLang(),
-                sentence_idx: curSentIdx
-            };
-            if (targetCoordinates.length > 0) {
-                bodyPayload.target_coordinates = targetCoordinates;
-                var visualTargets = targetCoordinates.filter(function(c) { return c.visual_idx !== undefined && c.visual_idx !== null; });
-                if (visualTargets.length) bodyPayload.visual_indices = visualTargets.map(function(c) { return c.visual_idx; });
-            }
-
-            var origin = {session: sZid, count: rows.length, scope: curSentIdx, targets: bodyPayload,
-                manifest: captureRewordManifest()};
+            var bodyPayload = window.RewordOperation.buildPayload(state);
+            var origin = {session: state.session, count: state.rows.length || state.targetCoordinates.length,
+                scope: state.scope, targets: bodyPayload, manifest: captureRewordManifest(state.manifestMap)};
             return rewordOperation.submit(origin, function() {
                 return fetch(resolveBackendUrl('/session/reword'), {
                     method: 'POST', headers: headers, body: JSON.stringify(bodyPayload)
                 }).then(function(res) { return readJsonResponse(res, 'Re-word failed'); }).then(function(response) {
-                    return window.RewordOperation.response(response, sZid, origin.manifest);
+                    return window.RewordOperation.response(response, state.session, origin.manifest);
                 });
+            });
+        }
+        window.onRewordClick = function() {
+            if (!workspaceCommandsReady()) return Promise.resolve();
+            if (isServerDisabled()) {
+                window.showToast("Action unavailable: server interaction is disabled", "warning");
+                return Promise.resolve();
+            }
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) return Promise.resolve();
+            var snap = rewordOperation.snapshot();
+            if (window.RewordOperation.busy(snap) || snap.phase === 'uncertain') {
+                return rewordOperation.submit({session: getSessionZid(), count: 0, scope: 0, targets: {}, manifest: {}}, function() {});
+            }
+            var before = captureRewordState();
+            if (before.error) { window.showToast(before.error, 'error'); return Promise.resolve(); }
+            if (!before.rows.length && !before.tokenOrders.length && !before.targetCoordinates.length) {
+                window.showToast("Please select rows to re-word.", "warning");
+                return Promise.resolve();
+            }
+            if (typeof fetch === 'undefined') { window.showToast("Reword unavailable in this environment.", "warning"); return Promise.resolve(); }
+            if (!before.session) { window.showToast("Session ZID missing.", "error"); return Promise.resolve(); }
+            if (!before.language) { window.showToast("Session language missing.", "error"); return Promise.resolve(); }
+            rewordPreflightBusy = true;
+            window.projectRewordTitle();
+            return window.flushPendingSaves().then(function() {
+                var after = captureRewordState();
+                if (!window.RewordOperation.sameIntent(before, after)) {
+                    window.showToast('Re-word stopped: card or selection changed during Save; review selection and run Re-word again.', 'warning');
+                    return;
+                }
+                return dispatchCapturedReword(after);
+            }, function(err) {
+                window.showToast('Save failed; action stopped: ' + formatErrorWithTrace(err, 'Network error'), 'error');
+            }).finally(function() {
+                rewordPreflightBusy = false;
+                window.projectRewordTitle();
             });
         };
 
@@ -11305,7 +11299,6 @@
             if (item.command.lookup) setStatusMessage(item.state.message,item.state.phase !== 'succeeded');
         }
         function sendExport(item) {
-            if (item.command.lookup) item.command.payload.fingerprint = FINGERPRINT;
             return fetch(resolveBackendUrl(item.command.path),{method:'POST',
                 headers:{'Content-Type':'application/json','X-API-Token':getApiToken()},
                 body:JSON.stringify(item.command.payload)}).then(function(res) {
@@ -11324,14 +11317,28 @@
         if (exportResendBtn) exportResendBtn.onclick = exportOperation.resend;
         var exportDismissBtn = document.getElementById('kw-export-dismiss');
         if (exportDismissBtn) exportDismissBtn.onclick = exportOperation.dismiss;
+        function captureActivationExportSig(lookup) {
+            try {
+                return window.ExportOperation.membershipSignature(lookup ? captureLookupExport() : captureMainExport());
+            } catch (err) {
+                return '';
+            }
+        }
+        function verifyExportMembership(command, payload) {
+            if (command.initialSig && !window.ExportOperation.sameMembership(command.initialSig, payload)) {
+                throw new Error('Selection changed before export dispatch; review selection and export again.');
+            }
+        }
         function startExport(path,lookup) {
-            return exportOperation.submit({origin:operationOrigin(),path:path,payload:null,lookup:lookup});
+            return exportOperation.submit({origin:operationOrigin(),path:path,payload:null,lookup:lookup,
+                initialSig:captureActivationExportSig(lookup)});
         }
         function prepareExport(item) {
             var origin = item.origin;
             if (!origin.session || !origin.language) throw new Error('Export session identity is unavailable');
             if (operationOrigin().scope !== origin.scope) throw new Error('Card changed before export dispatch; review selection and export again.');
             var payload = item.command.lookup ? captureLookupExport() : captureMainExport();
+            verifyExportMembership(item.command, payload);
             payload.session_zid = origin.session;
             payload.language = origin.language;
             return payload;
@@ -11345,7 +11352,7 @@
         window.submitLookupExport = function() {
             if (!workspaceCommandsReady()) return;
             if (exportOperation.blocked()) { exportOperation.repeat(); return; }
-            if (window.commitActiveEdit) window.commitActiveEdit();
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) return;
             startExport('/api/v1/export',true);
         };
         function activeExportCardRowIds(activeCard) {
@@ -11362,8 +11369,10 @@
             return getRowGroupIds(tr).some(function(id) { return cardRowIds.hasOwnProperty(String(id)); });
         }
         function appendTrTargets(tr, targets, seen) {
-            rowOccurrenceTargets(tr, null).forEach(function(t) {
-                addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma);
+            var list = rowOccurrenceTargets(tr, null);
+            var fbWid = list.length === 1 ? readRowWordId(tr) : null;
+            list.forEach(function(t) {
+                addExportTarget(targets, seen, t.sentence_idx, t.token_order, t.target_lemma, t.word_id != null ? t.word_id : fbWid);
             });
         }
         function tokenItemRowIds(item) {
@@ -11385,7 +11394,7 @@
             if (appendTokenRowTargets(item, trList, targets, seen)) return;
             var itemLemma = normalizeExportTargetLemma(item.target_lemma) || requireSelectionMembership().normalizeLemmaKey(item.lemma);
             if (Number(item.sentence_idx) > 0 && /^[0-9]+$/.test(String(item.token_order))) {
-                addExportTarget(targets, seen, item.sentence_idx, item.token_order, itemLemma);
+                addExportTarget(targets, seen, item.sentence_idx, item.token_order, itemLemma, item.word_id);
             }
         }
         function collectTokenExportTargets(activeCard, trList) {
@@ -11503,7 +11512,7 @@
                 window.showToast('Export unavailable in this environment.','warning');
                 return Promise.resolve();
             }
-            if (window.commitActiveEdit) window.commitActiveEdit();
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) return Promise.resolve();
             return startExport('/session/export',false);
         };
 
@@ -12271,20 +12280,6 @@
                 console.error('[Bootstrap] Failed to parse #mismatch-info JSON:', e);
             }
         }
-
-         (['onRewordClick']).forEach(function(name) {
-            var command = window[name];
-            if (typeof command !== 'function') return;
-            window[name] = function() {
-                if (!workspaceCommandsReady()) return Promise.resolve();
-                var args = arguments;
-                return window.flushPendingSaves().then(function() {
-                    return command.apply(window,  (Array.prototype.slice.call(args)));
-                }).catch(function(err) {
-                    window.showToast('Save failed; action stopped: ' + formatErrorWithTrace(err, 'Network error'), 'error');
-                });
-            };
-        });
 
         window.onSelectedClick = window.onRewordClick;
         var bootstrapScript = document.getElementById('kardenwort-bootstrap');

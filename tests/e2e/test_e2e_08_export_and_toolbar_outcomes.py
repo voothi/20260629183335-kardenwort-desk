@@ -1403,9 +1403,10 @@ def test_e2e_08_step722_phase5_f9_beim_constituent_export_and_resend(
         e2e_page.unroute("**/session/export", _intercept_export)
 
     assert len(captured_payloads) == 2
+    der_wid = next(w["id"] for w in e2e_world.get_words(zid) if w["lemma"] == "der")
     for pay in captured_payloads:
         tcoords = pay.get("target_coordinates") or []
-        assert tcoords == [{"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}], pay
+        assert tcoords == [{"sentence_idx": 1, "token_order": 0, "target_lemma": "der", "word_id": der_wid}], pay
 
     words_after_der = {w["lemma"]: w["selected"] for w in e2e_world.get_words(zid)}
     assert words_after_der == {"bei": 0, "der": 1, "Haus": 0, "Baum": 0}
@@ -1771,9 +1772,10 @@ def test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_p
         e2e_page.unroute("**/session/export", _ov_export_route)
 
     assert len(captured_ov) == 2
+    ov_der_wid = next(w["id"] for w in e2e_world.get_words(zid) if w["lemma"] == "der")
     for pay in captured_ov:
         assert pay.get("target_coordinates") == [
-            {"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}
+            {"sentence_idx": 1, "token_order": 0, "target_lemma": "der", "word_id": ov_der_wid}
         ], pay
     tsv_path = e2e_world.favorites_dir / f"{zid}-beim-{zid}.de.tsv"
     assert tsv_path.is_file()
@@ -1847,7 +1849,7 @@ def test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_p
 
     assert len(captured_active) == 1
     assert captured_active[0].get("target_coordinates") == [
-        {"sentence_idx": 1, "token_order": 0, "target_lemma": "der"}
+        {"sentence_idx": 1, "token_order": 0, "target_lemma": "der", "word_id": ov_der_wid}
     ], captured_active[0]
     rows_active = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
     assert [r["WordSource"] for r in rows_active] == ["der"]
@@ -1869,8 +1871,9 @@ def test_e2e_08_step723_phase6_a6_beim_overview_export_resend_active_token_and_p
         e2e_page.unroute("**/session/export")
 
     assert len(captured_child) == 1
+    child_bei_wid = next(w["id"] for w in e2e_world.get_words(zid) if w["lemma"] == "bei")
     assert captured_child[0].get("target_coordinates") == [
-        {"sentence_idx": 1, "token_order": 0, "target_lemma": "bei"}
+        {"sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": child_bei_wid}
     ], captured_child[0]
     rows_child = list(csv.DictReader(tsv_path.read_text(encoding="utf-8").splitlines(), delimiter="\t"))
     assert [r["WordSource"] for r in rows_child] == ["bei"]

@@ -178,17 +178,23 @@
         return payload;
     }
 
+    function parseJsonObject(txt) {
+        try {
+            var parsed = JSON.parse(txt);
+            return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+                ? parsed : { _nonJson: true, rawText: txt };
+        } catch (err) {
+            console.error('[kardenwort-dict] Non-JSON server response:', err);
+            return { _nonJson: true, rawText: txt };
+        }
+    }
+
     function readJsonResponse(res) {
         return res.text().then(function (txt) {
-            if (!txt) {
-                return {};
+            if (!txt || !String(txt).trim()) {
+                return { _nonJson: true, _emptyBody: true, rawText: txt || '' };
             }
-            try {
-                return JSON.parse(txt);
-            } catch (err) {
-                console.error('[kardenwort-dict] Non-JSON server response:', err);
-                return { _nonJson: true, rawText: txt };
-            }
+            return parseJsonObject(txt);
         });
     }
 
@@ -287,11 +293,24 @@
         setStatus(root, state, errorMsg, 'error', 0);
     }
 
+    function hasMatchingSession(state, payload, inner) {
+        var zid = inner && inner.session_zid !== undefined ? inner.session_zid : (payload && payload.session_zid);
+        return typeof zid === 'string' && zid === state.sessionZid;
+    }
+
+    function isValidTagAck(state, payload, inner) {
+        if (!payload || (payload.status !== 'success' && inner.status !== 'success')) {
+            return false;
+        }
+        if (!hasMatchingSession(state, payload, inner)) {
+            return false;
+        }
+        return typeof inner.fingerprint === 'string' && inner.fingerprint.trim().length > 0;
+    }
+
     function applyTagSuccess(root, state, checkbox, newStatus, payload) {
         var inner = unwrapPayload(payload);
-        if (inner.fingerprint) {
-            state.fingerprint = String(inner.fingerprint);
-        }
+        state.fingerprint = inner.fingerprint.trim();
         checkbox._kwAckChecked = newStatus;
         clearRetriedCheckbox(state, checkbox);
         if (state.pendingTagCount <= 1 && canShowTagStatus(state)) {
@@ -315,6 +334,11 @@
         return readJsonResponse(res).then(function (payload) {
             if (isFailureResponse(res, payload)) {
                 failTagMutation(root, state, checkbox, rowEl, seq, formatErrorResponse(res, payload, 'Error updating tag'));
+                return;
+            }
+            var inner = unwrapPayload(payload);
+            if (!isValidTagAck(state, payload, inner)) {
+                failTagMutation(root, state, checkbox, rowEl, seq, 'Tag outcome unconfirmed: invalid server acknowledgement');
                 return;
             }
             applyTagSuccess(root, state, checkbox, newStatus, payload);
@@ -563,30 +587,78 @@
         return fx && fx.prepared === true ? formatArticlePreparedEffect(details, fx, hint) : '';
     }
 
+    function isValidExportDelivery(deliveryState) {
+        return ['ready', 'favorites_saved', 'import_started', 'import_complete'].indexOf(deliveryState) !== -1;
+    }
+
+    function isValidExportAck(state, payload, inner) {
+        if (!payload || (payload.status !== 'success' && inner.status !== 'success')) {
+            return false;
+        }
+        if (!hasMatchingSession(state, payload, inner)) {
+            return false;
+        }
+        return isValidExportDelivery(inner.delivery_state) &&
+            Number.isInteger(inner.exported_count) && inner.exported_count >= 1;
+    }
+
+    function isSkippedExport(state, payload, inner) {
+        if (inner.status !== 'skipped' && (!payload || payload.status !== 'skipped')) {
+            return false;
+        }
+        var zid = inner.session_zid !== undefined ? inner.session_zid : (payload && payload.session_zid);
+        return zid === undefined || zid === state.sessionZid;
+    }
+
+    function formatExportSuccessMessage(inner) {
+        var suffix = inner.exported_count === 1 ? ' card' : ' cards';
+        var moved = (inner.destination_mode === 'owner_contained' && inner.destination_relocated === true)
+            ? ' (separate owner folder)' : '';
+        var skipNote = inner.source_selection_skipped === true ? ' (source selection skipped)' : '';
+        return 'Exported ' + inner.exported_count + suffix + skipNote + moved;
+    }
+
     function handleExportResponse(root, state, res) {
         return readJsonResponse(res).then(function (payload) {
             var inner = unwrapPayload(payload);
             if (isFailureResponse(res, payload)) {
                 var fxMsg = formatArticleExportEffects(payload, inner);
-                var errMsg = fxMsg || ('Export failed: ' + formatErrorResponse(res, payload, 'Export failed'));
-                failExport(root, state, errMsg);
+                failExport(root, state, fxMsg || ('Export failed: ' + formatErrorResponse(res, payload, 'Export failed')));
+                return;
+            }
+            if (isSkippedExport(state, payload, inner)) {
+                state.lastExportError = null;
+                setStatus(root, state, inner.message || payload.message || 'Export skipped', 'error', 2500);
+                return;
+            }
+            if (!isValidExportAck(state, payload, inner)) {
+                failExport(root, state, 'Export outcome unknown: invalid server acknowledgement; verify exported files before retrying.');
                 return;
             }
             state.lastExportError = null;
-            if (inner.status === 'skipped') {
-                setStatus(root, state, inner.message || 'Export skipped', 'error', 2500);
-                return;
-            }
-            if (typeof inner.exported_count === 'number') {
-                var suffix = inner.exported_count === 1 ? ' card' : ' cards';
-                var moved = (inner.destination_mode === 'owner_contained' && inner.destination_relocated === true)
-                    ? ' (separate owner folder)' : '';
-                var skipNote = inner.source_selection_skipped === true ? ' (source selection skipped)' : '';
-                setStatus(root, state, 'Exported ' + inner.exported_count + suffix + skipNote + moved, 'success', 2500);
-                return;
-            }
-            setStatus(root, state, 'Export started!', 'success', 2500);
+            setStatus(root, state, formatExportSuccessMessage(inner), 'success', 2500);
         });
+    }
+
+    function checkboxSelectionKey(cb) {
+        var rowEl = closestRow(cb);
+        var rowId = readAttr(cb, rowEl, 'data-row-id') || '';
+        var sent = readAttr(cb, rowEl, 'data-sentence-idx') || '';
+        var tok = readAttr(cb, rowEl, 'data-token-order') || '';
+        var occ = readAttr(cb, rowEl, 'data-occurrence-targets') || '';
+        return rowId + ':' + sent + ':' + tok + ':' + occ;
+    }
+
+    function captureExportSelectionSignature(root, useAck) {
+        var boxes = root.querySelectorAll('.kw-tag-checkbox');
+        var keys = [];
+        for (var i = 0; i < boxes.length; i++) {
+            var active = useAck ? Boolean(boxes[i]._kwAckChecked) : Boolean(boxes[i].checked);
+            if (active) {
+                keys.push(checkboxSelectionKey(boxes[i]));
+            }
+        }
+        return keys.sort().join('|');
     }
 
     function dispatchExport(root, state, btn) {
@@ -603,19 +675,25 @@
             })
             .catch(function (err) {
                 console.error('[kardenwort-dict] Export request failed:', err);
-                failExport(root, state, 'Offline (export failed)');
+                failExport(root, state, 'Export outcome uncertain: connection lost; effects may have been saved. Verify before retrying.');
             })
             .then(function () {
                 finishExportButton(state, btn);
             });
     }
 
-    function finishOrDispatchExport(root, state, btn, waitedForTags) {
+    function finishOrDispatchExport(root, state, btn, waitedForTags, intendedSig) {
         if (state.pendingTagCount > 0) {
-            return drainTagQueueAndExport(root, state, btn, true);
+            return drainTagQueueAndExport(root, state, btn, true, intendedSig);
         }
         if (waitedForTags && state.lastTagError) {
             failExport(root, state, 'Export cancelled: ' + state.lastTagError);
+            finishExportButton(state, btn);
+            return Promise.resolve();
+        }
+        if (captureExportSelectionSignature(root, false) !== intendedSig ||
+            captureExportSelectionSignature(root, true) !== intendedSig) {
+            failExport(root, state, 'Export stopped: selection changed before export; review selection and click Export again.');
             finishExportButton(state, btn);
             return Promise.resolve();
         }
@@ -626,10 +704,10 @@
         return exportPromise;
     }
 
-    function drainTagQueueAndExport(root, state, btn, waitedForTags) {
+    function drainTagQueueAndExport(root, state, btn, waitedForTags, intendedSig) {
         var tail = state.tagQueue;
         return tail.then(function () {
-            return finishOrDispatchExport(root, state, btn, waitedForTags);
+            return finishOrDispatchExport(root, state, btn, waitedForTags, intendedSig);
         });
     }
 
@@ -637,10 +715,11 @@
         state.exportInFlight = true;
         state.lastExportError = null;
         btn.disabled = true;
+        var intendedSig = captureExportSelectionSignature(root, false);
         var waitedForTags = state.pendingTagCount > 0;
         beginTagBatchIfIdle(state);
         setStatus(root, state, waitedForTags ? 'Saving selection...' : 'Exporting...', 'pending', 0);
-        drainTagQueueAndExport(root, state, btn, waitedForTags);
+        drainTagQueueAndExport(root, state, btn, waitedForTags, intendedSig);
     }
 
     function bindExportButton(root, state) {

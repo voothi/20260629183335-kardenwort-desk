@@ -105,6 +105,53 @@
         var msg = count + (count === 1 ? ' card ' : ' cards ') + outcomes[payload.delivery_state];
         return {phase:'succeeded',message:msg + acknowledgedSuffix(payload)};
     }
+    function positiveWordId(value) {
+        var num = Number(value);
+        return Number.isInteger(num) && num >= 1 ? num : null;
+    }
+    function exportCoordKey(target) {
+        var tok = target.token_order !== undefined && target.token_order !== null ? Number(target.token_order) : -1;
+        return Number(target.sentence_idx || 0) + ':' + tok;
+    }
+    function targetOwnerKey(target) {
+        if (!target || typeof target !== 'object') return '';
+        var wid = positiveWordId(target.word_id);
+        if (wid !== null) return 'w:' + wid + ':' + exportCoordKey(target);
+        var lem = typeof target.target_lemma === 'string' ? target.target_lemma.trim().toLowerCase() : '';
+        return 'c:' + exportCoordKey(target) + ':' + lem;
+    }
+    function sortedUniqueKeys(items, keyFn) {
+        var seen = Object.create(null);
+        var out = [];
+        (items || []).forEach(function (item) {
+            var key = keyFn(item);
+            if (key && !seen[key]) { seen[key] = true; out.push(key); }
+        });
+        return out.sort().join('|');
+    }
+    function hasWordIds(targets) {
+        return Array.isArray(targets) && targets.length > 0 && targets.every(function (target) {
+            return target && positiveWordId(target.word_id) !== null;
+        });
+    }
+    function membershipSignature(payload) {
+        if (!payload || typeof payload !== 'object') return '';
+        var scope = payload.overview === true ? 'ov:' : 'sc:';
+        var targets = payload.target_coordinates;
+        if (hasWordIds(targets)) return scope + sortedUniqueKeys(targets, targetOwnerKey);
+        var rows = sortedUniqueKeys(payload.selected_row_ids || payload.row_ids, function (id) { return String(Number(id)); });
+        var coords = sortedUniqueKeys(targets, exportCoordKey);
+        return scope + 'r:' + rows + ';c:' + coords;
+    }
+    function sameMembership(before, after) {
+        var sigA = typeof before === 'string' ? before : membershipSignature(before);
+        var sigB = typeof after === 'string' ? after : membershipSignature(after);
+        return Boolean(sigA) && sigA === sigB;
+    }
+    function staleReviewSuffix(payload) {
+        var code = payload && payload.error_code ? String(payload.error_code) : '';
+        return code === 'ROW_STALE' ? ' Review the selection and start a fresh export.' : '';
+    }
     function busy(state) { return ['saving','pending'].indexOf(state.phase) !== -1; }
     function risky(state) { return ['unknown','partial'].indexOf(state.phase) !== -1; }
     function transition(state, phase, message) {
@@ -136,7 +183,7 @@
         function diagnostic(result) {
             if (result.phase === 'unknown') return 'Export failed: result unknown; server or Anki work may still be active. Check Anki before resending; completion cannot be confirmed here.';
             if (result.phase === 'skipped') return 'Export skipped: ' + options.error(result.payload);
-            return 'Export failed: ' + options.error(result.payload);
+            return 'Export failed: ' + options.error(result.payload) + staleReviewSuffix(result.payload);
         }
         function send(item) {
             publish(item,'pending','Exporting...');
@@ -175,5 +222,8 @@
         function dismiss() { if (request && active(request)) options.dismiss(); }
         return {submit:submit,blocked:blocked,repeat:repeat,resend:resend,dismiss:dismiss};
     }
-    window.ExportOperation = {create:create,classify:classify,busy:busy,risky:risky,transition:transition};
+    window.ExportOperation = {
+        create:create,classify:classify,busy:busy,risky:risky,transition:transition,
+        membershipSignature:membershipSignature,sameMembership:sameMembership
+    };
 })();

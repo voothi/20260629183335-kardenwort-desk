@@ -73,10 +73,51 @@
         if ((allowed[state.phase] || []).indexOf(phase) === -1) throw new Error('Invalid Re-text transition');
         return {phase:phase, message:message || ''};
     }
+    function parseSeq(payload) {
+        if (!payload || typeof payload !== 'object') return null;
+        var raw = payload.retext_seq !== undefined ? payload.retext_seq : payload.session_revision;
+        return Number.isInteger(raw) && raw >= 0 ? raw : null;
+    }
+    function hasReconcilePort(options) {
+        return typeof options.read === 'function' && typeof options.recovery === 'function';
+    }
+    function newerCommitted(statusSeq, replySeq, foreignSeen) {
+        if (statusSeq !== null && replySeq !== null) return statusSeq > replySeq;
+        return Boolean(foreignSeen);
+    }
     function busy(state) { return ['saving','pending','applying'].indexOf(state.phase) !== -1; }
     function blocked(state) { return busy(state) || ['unknown','saved_view_failed'].indexOf(state.phase) !== -1; }
     function create(options) {
-        var request = null, sequence = 0;
+        var request = null, sequence = 0, highestSeq = Object.create(null);
+        function trackSeq(session, seq) {
+            if (!session || seq === null) return;
+            if ((highestSeq[session] || 0) < seq) highestSeq[session] = seq;
+        }
+        function streamSession(data) {
+            if (data && typeof data.session_zid === 'string' && data.session_zid) return data.session_zid;
+            return request ? request.origin.session : '';
+        }
+        function isForeignRetext(data, sid) {
+            if (typeof data.retext_request_id === 'string' && data.retext_request_id.indexOf(options.client + ':') !== 0) return true;
+            var seq = parseSeq(data);
+            return seq !== null && data.stage === 'translated_text' && seq > (highestSeq[sid] || 0);
+        }
+        function isActiveBlockedSession(sid) {
+            return Boolean(request && active(request) && blocked(request.state) && sid === request.origin.session);
+        }
+        function recordStreamEvidence(data) {
+            if (!data || typeof data !== 'object') return;
+            var sid = streamSession(data);
+            var foreign = isForeignRetext(data, sid);
+            trackSeq(sid, parseSeq(data));
+            if (foreign && isActiveBlockedSession(sid)) request.foreignSeen = true;
+        }
+        function staleStream(data) {
+            if (!data || data.stage !== 'translated_text') return false;
+            var seq = parseSeq(data);
+            var sid = streamSession(data);
+            return seq !== null && Boolean(sid) && (highestSeq[sid] || 0) > seq;
+        }
         function active(item) { return request === item && options.current(item.origin); }
         function publish(item, phase, message) {
             item.state = transition(item.state,phase,message);
@@ -105,10 +146,50 @@
                 finish(item,{phase:'saved_view_failed',message:'Re-text saved; view refresh failed: ' + options.error(error)});
             });
         }
+        function applyRecovered(item, response) {
+            try {
+                return apply(item, options.recovery(response, item.origin));
+            } catch (err) {
+                finish(item, {phase:'saved_view_failed',message:'Re-text saved; view refresh required: ' + options.error(err)});
+            }
+        }
+        function resolveReconciled(item, result, response) {
+            if (!active(item)) return;
+            var statusSeq = parseSeq(unwrap(response));
+            var replySeq = parseSeq(result.payload);
+            trackSeq(item.origin.session, statusSeq);
+            trackSeq(item.origin.session, replySeq);
+            if (newerCommitted(statusSeq, replySeq, item.foreignSeen)) return applyRecovered(item, response);
+            return apply(item, result);
+        }
+        function knownStale(item, result) {
+            var replySeq = parseSeq(result.payload);
+            return Boolean(item.foreignSeen) || (replySeq !== null && (highestSeq[item.origin.session] || 0) > replySeq);
+        }
+        function handleReconcileError(item, result, err) {
+            if (!active(item)) return;
+            if (knownStale(item, result)) {
+                finish(item, {phase:'saved_view_failed',message:'Re-text saved; view refresh required: ' + options.error(err)});
+                return;
+            }
+            return apply(item, result);
+        }
+        function shouldReconcile(item, result) {
+            if (!hasReconcilePort(options)) return false;
+            return Boolean(item.foreignSeen) || parseSeq(result.payload) !== null || (highestSeq[item.origin.session] || 0) > 0;
+        }
+        function reconcile(item, result) {
+            if (!shouldReconcile(item, result)) return apply(item, result);
+            return Promise.resolve().then(function() { return options.read(item.origin); }).then(function(response) {
+                return resolveReconciled(item, result, response);
+            }, function(err) {
+                return handleReconcileError(item, result, err);
+            });
+        }
         function receive(item, response) {
             if (!active(item)) return;
             var result = classify(response,item.origin);
-            if (result.phase === 'committed') return apply(item,result);
+            if (result.phase === 'committed') return reconcile(item,result);
             finish(item,result);
         }
         function send(item) {
@@ -157,6 +238,8 @@
             });
         }
         function ignoreStream(data) {
+            if (staleStream(data)) return true;
+            recordStreamEvidence(data);
             if (!data || typeof data.retext_request_id !== 'string') return false;
             if (data.retext_request_id.indexOf(options.client + ':') === 0) return true;
             return request && active(request) && blocked(request.state);

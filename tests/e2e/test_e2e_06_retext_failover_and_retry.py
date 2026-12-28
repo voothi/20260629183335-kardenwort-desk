@@ -344,6 +344,12 @@ def _seed_beim_failed_for_f20(e2e_world: E2EWorld, zid: str) -> None:
             },
         ],
     )
+    with e2e_world.adapter.db.get_connection() as conn:
+        conn.execute(
+            "UPDATE words SET word_destination = ? "
+            "WHERE session_zid = ? AND sentence_index = 1 AND token_order = 0 AND lemma = 'bei';",
+            ("[Error: 429 Too Many Requests]", zid),
+        )
 
 
 def test_save_admission_f20_ui_stale_row_retry_and_stale_reword_after_name_reuse(

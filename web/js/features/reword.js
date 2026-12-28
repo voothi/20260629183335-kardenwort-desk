@@ -184,13 +184,155 @@
         }
         return {submit: submit, snapshot: snapshot, dismiss: dismiss, observe: observe};
     }
+    function parsePositiveInt(value) {
+        var num = Number(value);
+        return Number.isInteger(num) && num >= 1 ? num : null;
+    }
+    function coordNum(value, fallback) {
+        return value !== undefined && value !== null && value !== '' ? Number(value) : fallback;
+    }
+    function visualSuffix(target) {
+        return target.visual_idx !== undefined && target.visual_idx !== null ? ':v' + Number(target.visual_idx) : '';
+    }
+    function ownerKey(target) {
+        if (!target || typeof target !== 'object') return '';
+        var wid = parsePositiveInt(target.word_id);
+        var base = coordNum(target.sentence_idx, 0) + ':' + coordNum(target.token_order, -1) + visualSuffix(target);
+        if (wid !== null) return 'w:' + wid + ':' + base;
+        return 'c:' + base + ':r' + coordNum(target.row_id, -1);
+    }
+    function ownerSignature(targets) {
+        var seen = Object.create(null);
+        var keys = [];
+        (targets || []).forEach(function (target) {
+            var key = ownerKey(target);
+            if (key && !seen[key]) {
+                seen[key] = true;
+                keys.push(key);
+            }
+        });
+        return keys.sort().join('|');
+    }
+    function sameOriginScope(before, after) {
+        if (!before || !after) return false;
+        return before.session === after.session && before.mount === after.mount &&
+            Number(before.scope) === Number(after.scope);
+    }
+    function sameIntent(before, after) {
+        if (!sameOriginScope(before, after) || before.mode !== after.mode) return false;
+        return Boolean(before.signature) && before.signature === after.signature;
+    }
+    function survivingManifestMap(allRowIds, deletedSet) {
+        var deleted = deletedSet || Object.create(null);
+        var unique = [];
+        var seen = Object.create(null);
+        (allRowIds || []).forEach(function (raw) {
+            var num = parseInt(String(raw), 10);
+            if (!isNaN(num) && !seen[num] && !deleted[String(num)]) {
+                seen[num] = true;
+                unique.push(num);
+            }
+        });
+        unique.sort(function (a, b) { return a - b; });
+        var map = Object.create(null);
+        unique.forEach(function (id, idx) { map[String(id)] = idx; });
+        return map;
+    }
+    function remapRowIds(rowIds, manifestMap) {
+        var out = [];
+        (rowIds || []).forEach(function (id) {
+            var key = String(id);
+            var mapped = Object.prototype.hasOwnProperty.call(manifestMap, key)
+                ? manifestMap[key] : parseInt(key, 10);
+            if (!isNaN(mapped) && out.indexOf(mapped) === -1) out.push(mapped);
+        });
+        return out;
+    }
+    function candidateById(candidates, candidateId) {
+        if (candidateId === undefined || candidateId === null || String(candidateId) === '') return null;
+        var strId = String(candidateId);
+        for (var i = 0; i < candidates.length; i++) {
+            if (candidates[i].id === strId) return strId;
+        }
+        return null;
+    }
+    function candidateByWordId(candidates, wordId) {
+        if (wordId === undefined || wordId === null || String(wordId) === '') return null;
+        var strWid = String(wordId);
+        for (var i = 0; i < candidates.length; i++) {
+            if (candidates[i].wordId && candidates[i].wordId === strWid) return candidates[i].id;
+        }
+        return null;
+    }
+    function deltaLemmaKey(delta) {
+        var raw = delta ? (delta.target_lemma || delta.lemma) : '';
+        return raw ? String(raw).trim().toLowerCase() : '';
+    }
+    function matchByIdPair(candidates, delta, id) {
+        return candidateById(candidates, delta && delta.row_id) || candidateById(candidates, id);
+    }
+    function matchByLemma(candidates, delta, id, norm) {
+        var list = candidates.filter(function (c) { return c.lemma === norm; });
+        if (list.length === 1) return list[0].id;
+        return list.length > 1 ? matchByIdPair(list, delta, id) : null;
+    }
+    function deltaCoordLabel(id, delta, coordKey) {
+        if (coordKey) return coordKey;
+        if (delta && delta.sentence_idx !== undefined && delta.token_order !== undefined) {
+            return String(delta.sentence_idx) + ':' + String(delta.token_order);
+        }
+        return String(id);
+    }
+    function resolveSharedCandidate(candidates, id, delta) {
+        var byWid = delta ? candidateByWordId(candidates, delta.word_id) : null;
+        if (byWid !== null) return byWid;
+        var norm = deltaLemmaKey(delta);
+        return norm ? matchByLemma(candidates, delta, id, norm) : matchByIdPair(candidates, delta, id);
+    }
+    function resolveDeltaTarget(candidates, id, delta, coordKey) {
+        if (!Array.isArray(candidates) || !candidates.length) return String(id);
+        if (candidates.length === 1) return candidates[0].id;
+        var hit = resolveSharedCandidate(candidates, id, delta);
+        if (hit !== null) return hit;
+        throw new Error('Ambiguous occurrence delta for shared coordinate: ' + deltaCoordLabel(id, delta, coordKey));
+    }
+    function bindRetryTarget(target, rowWid, rowLem) {
+        var copy = {sentence_idx: Number(target.sentence_idx), token_order: Number(target.token_order)};
+        var rawLem = target.target_lemma ? String(target.target_lemma).trim() : rowLem;
+        if (rawLem) copy.target_lemma = rawLem;
+        var wid = parsePositiveInt(target.word_id !== undefined ? target.word_id : rowWid);
+        if (wid !== null) copy.word_id = wid;
+        return copy;
+    }
+    function buildRetryTargets(targets, rowWid, rowLem) {
+        var list = Array.isArray(targets) ? targets : [];
+        var fbWid = list.length === 1 ? rowWid : null;
+        var fbLem = list.length === 1 ? (rowLem || '') : '';
+        return list.map(function (t) { return bindRetryTarget(t, fbWid, fbLem); });
+    }
+    function buildPayload(state) {
+        var payload = {session_zid: state.session, row_ids: state.rows, token_orders: state.tokenOrders,
+            language: state.language, sentence_idx: state.scope};
+        if (state.targetCoordinates && state.targetCoordinates.length > 0) {
+            payload.target_coordinates = state.targetCoordinates;
+            var vis = state.targetCoordinates.filter(function (c) { return c.visual_idx !== undefined && c.visual_idx !== null; });
+            if (vis.length) payload.visual_indices = vis.map(function (c) { return c.visual_idx; });
+        }
+        return payload;
+    }
     function targetIdentity(targets) {
         return (targets || []).map(function(target) {
             var lemma = target && (target.target_lemma || target.lemma)
                 ? String(target.target_lemma || target.lemma).trim().toLowerCase()
                 : '';
-            return Number(target.sentence_idx) + ':' + Number(target.token_order) + ':' + lemma;
+            var wid = target ? parsePositiveInt(target.word_id) : null;
+            return Number(target.sentence_idx) + ':' + Number(target.token_order) + ':' + lemma + (wid !== null ? ':w' + wid : '');
         }).sort().join(',');
     }
-    window.RewordOperation = {create: create, busy: busy, title: title, error: error, safeText: safeText, response: response};
+    window.RewordOperation = {
+        create: create, busy: busy, title: title, error: error, safeText: safeText, response: response,
+        ownerSignature: ownerSignature, sameIntent: sameIntent,
+        survivingManifestMap: survivingManifestMap, remapRowIds: remapRowIds,
+        resolveDeltaTarget: resolveDeltaTarget, buildRetryTargets: buildRetryTargets, buildPayload: buildPayload
+    };
 })();
