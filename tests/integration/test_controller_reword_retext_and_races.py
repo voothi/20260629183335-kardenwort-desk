@@ -4572,3 +4572,179 @@ def test_step724_phase2_r2_http_renamed_deletion_receipts_and_controls(tmp_path:
             events.EventDispatcher.get_instance().unregister(ord_zid, ch_ord)
             events.EventDispatcher.get_instance().unregister(rcpt_zid, ch_rcpt)
             events.EventDispatcher.get_instance().unregister(beim_zid, ch_beim)
+
+
+def test_save_admission_f1_f2_http_invalid_lemma_and_selection_rejected(tmp_path: Path) -> None:
+    """F1/F2 HTTP: POST /session/save rejects blank lemmas and unknown selection tokens atomically with 400."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner = "20261228102001"
+        rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "1"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner, rows)
+        assert env.adapter.update_word_selection(owner, 0, 0, True, target_sentence_idx=1, overview=True) is True
+        ch = events.EventDispatcher.get_instance().register(owner)
+        try:
+            words_before, ov_before, rcpts_before = _step724_http_cold_state(db_path, owner)
+            assert words_before[0]["selected"] == 1 and ov_before == [(1, 0)] and rcpts_before == []
+
+            now_ts = int(time.time())
+            bad_f1_req = {
+                "session_zid": owner,
+                "language": "de",
+                "save_request_id": f"{now_ts:010d}-{'1' * 32}",
+                "deltas": [
+                    {
+                        "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                        "column": "_delete", "value": True,
+                    },
+                    {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordSource", "value": "",
+                    },
+                ],
+            }
+            st1, pay1 = _post_json(env.port, "/session/save", bad_f1_req)
+            assert st1 == 400 and pay1.get("error_code") == "INVALID_PAYLOAD", (st1, pay1)
+            assert _drain(ch) == []
+            assert _step724_http_cold_state(db_path, owner) == (words_before, ov_before, rcpts_before)
+
+            for bad_sel in ("oops", 2, "   "):
+                st2, pay2 = _post_json(
+                    env.port,
+                    "/session/save",
+                    {
+                        "session_zid": owner,
+                        "language": "de",
+                        "deltas": [{
+                            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                            "column": "DeskSelected", "value": bad_sel,
+                        }],
+                    },
+                )
+                assert st2 == 400 and pay2.get("error_code") == "INVALID_PAYLOAD", (bad_sel, st2, pay2)
+                assert _drain(ch) == []
+                words_now, ov_now, rcpts_now = _step724_http_cold_state(db_path, owner)
+                assert (words_now, ov_now, rcpts_now) == (words_before, ov_before, rcpts_before)
+                assert words_now[0]["selected"] == 1
+        finally:
+            events.EventDispatcher.get_instance().unregister(owner, ch)
+
+
+def test_save_admission_f1_f2_http_valid_and_auth_precedence_controls(tmp_path: Path) -> None:
+    """F1/F2 HTTP positive controls: 403 auth precedes payload checks; valid rename, empty translation, clear work."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner = "20261228102002"
+        rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "1"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner, rows)
+        words_before, ov_before, rcpts_before = _step724_http_cold_state(db_path, owner)
+
+        st_auth, pay_auth = _post_json(
+            env.port,
+            "/session/save",
+            {
+                "session_zid": owner,
+                "language": "de",
+                "deltas": [{
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                    "column": "WordSource", "value": "",
+                }],
+            },
+            token="wrong-token",
+        )
+        assert st_auth == 403 and pay_auth.get("error_code") == "UNAUTHORIZED", (st_auth, pay_auth)
+        assert _step724_http_cold_state(db_path, owner) == (words_before, ov_before, rcpts_before)
+
+        st_ok, pay_ok = _post_json(
+            env.port,
+            "/session/save",
+            {
+                "session_zid": owner,
+                "language": "de",
+                "deltas": [
+                    {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordSource", "value": "Heim",
+                    },
+                    {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "WordDestination", "value": "",
+                    },
+                    {
+                        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                        "column": "DeskSelected", "value": "",
+                    },
+                ],
+            },
+        )
+        assert st_ok == 200, (st_ok, pay_ok)
+        words_after, _, _ = _step724_http_cold_state(db_path, owner)
+        assert [(w["lemma"], w["word_destination"], w["selected"]) for w in words_after] == [
+            ("Heim", "", 0),
+            ("Baum", "derevo", 0),
+        ]
+
+
+def test_save_admission_f8_f9_http_duplicate_and_non_string_rejected(tmp_path: Path) -> None:
+    """F8/F9 HTTP: Duplicate ordinary cell edits and non-string text values return HTTP 400 INVALID_PAYLOAD."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner = "20261228102003"
+        rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Haus.", "Dom.", "", "", "1"],
+            ["0", "Baum", "Baum", "derevo", "2", "Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner, rows)
+        ch = events.EventDispatcher.get_instance().register(owner)
+        try:
+            words_before, ov_before, rcpts_before = _step724_http_cold_state(db_path, owner)
+            # F8: duplicate WordSource assignments in one request
+            st_dup, pay_dup = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": owner,
+                    "language": "de",
+                    "deltas": [
+                        {
+                            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                            "column": "WordSource", "value": "Heim",
+                        },
+                        {
+                            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                            "column": "WordSource", "value": "Hof",
+                        },
+                    ],
+                },
+            )
+            assert st_dup == 400 and pay_dup.get("error_code") == "INVALID_PAYLOAD", (st_dup, pay_dup)
+            assert _drain(ch) == []
+            assert _step724_http_cold_state(db_path, owner) == (words_before, ov_before, rcpts_before)
+
+            # F9: boolean lemma and object lemma/translation must return 400 INVALID_PAYLOAD (never 200 or 500)
+            for col, bad_val in (("WordSource", False), ("WordSource", {}), ("WordDestination", {})):
+                st_type, pay_type = _post_json(
+                    env.port,
+                    "/session/save",
+                    {
+                        "session_zid": owner,
+                        "language": "de",
+                        "deltas": [{
+                            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                            "column": col, "value": bad_val,
+                        }],
+                    },
+                )
+                assert st_type == 400 and pay_type.get("error_code") == "INVALID_PAYLOAD", (
+                    col, bad_val, st_type, pay_type
+                )
+                assert _drain(ch) == []
+                assert _step724_http_cold_state(db_path, owner) == (words_before, ov_before, rcpts_before)
+        finally:
+            events.EventDispatcher.get_instance().unregister(owner, ch)

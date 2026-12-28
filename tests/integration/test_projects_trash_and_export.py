@@ -14435,3 +14435,208 @@ def test_step723_phase8i_sec8h2_execute_export_bounded_companion_and_classify_ts
     small_tsv.write_text("WordSource\tWordDestination\nCat\tKot\n", encoding="utf-8")
     classified = desk._classify_tsv_source_file(small_tsv)
     assert classified["kind"] == "plain_working" and len(classified["data_rows"]) == 1
+
+
+def _save_admission_seed_haus_baum_tsv(root: Path, zid: str = "20261228101001"):
+    cfg_path, cfg, paths, results_dir = _step724_p3_make_owned_tsv_env(root / "work")
+    tsv_file = results_dir / f"{zid}-dir.de.tsv"
+    headers = [
+        "TokenOrder", "SentenceSourceIndex", "SentenceSource", "Quotation",
+        "WordSource", "WordDestination", "DeskSelected",
+    ]
+    rows = [
+        ["0", "1", "Das Haus.", "Haus", "Haus", "dom", "1"],
+        ["0", "2", "Der Baum.", "Baum", "Baum", "derevo", "0"],
+    ]
+    desk.save_tsv_rows_safely(tsv_file, [], headers, rows)
+    return cfg_path, cfg, paths, tsv_file, zid
+
+
+def test_save_admission_f1_tsv_blank_and_whitespace_lemma_rejected(tmp_path: Path) -> None:
+    """F1 TSV & CLI: Empty or whitespace-only lemma without Delete fails with INVALID_PAYLOAD and unchanged bytes."""
+    for idx, bad_val in enumerate(("", "   ", "\ufeff", "\u0085")):
+        sub = tmp_path / f"f1_tsv_{idx}"
+        cfg_path, cfg, paths, tsv_file, zid = _save_admission_seed_haus_baum_tsv(sub, f"202612281011{idx:02d}")
+        raw_before, _, _, _, fp_before, _, _ = _step724_p3_independent_read(tsv_file)
+        batch = [
+            {
+                "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                "column": "WordDestination", "value": "must-not-write",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": bad_val,
+            },
+        ]
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(tsv_file, batch, cfg, paths, language="de", fingerprint=fp_before)
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (bad_val, exc_info.value.error_code)
+        raw_after, _, _, _, fp_after, _, _ = _step724_p3_independent_read(tsv_file)
+        assert raw_after == raw_before and fp_after == fp_before
+
+        if idx == 0:
+            deltas_file = sub / "f1_cli.json"
+            deltas_file.write_text(json.dumps(batch), encoding="utf-8")
+            rc, _out, _err, parsed = _step724_p3_run_cli_edit_save(
+                cfg_path, deltas_file, zid, "de", tsv_file, sub / "cli_tmp"
+            )
+            assert rc != 0 and parsed.get("error_code") == "INVALID_PAYLOAD", (rc, parsed)
+            assert tsv_file.read_bytes() == raw_before
+
+
+def test_save_admission_f2_tsv_invalid_selection_preserves_selected(tmp_path: Path) -> None:
+    """F2 TSV & CLI: Unknown selection text, unsupported ints, and whitespace fail closed with unchanged bytes."""
+    for idx, bad_val in enumerate(("oops", 2, "   ", 1.0, [], {})):
+        sub = tmp_path / f"f2_tsv_{idx}"
+        cfg_path, cfg, paths, tsv_file, zid = _save_admission_seed_haus_baum_tsv(sub, f"202612281012{idx:02d}")
+        raw_before, _, _, rows_before, fp_before, _, _ = _step724_p3_independent_read(tsv_file)
+        assert rows_before[0][6] == "1" and rows_before[1][6] == "0"
+        delta = {
+            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+            "column": "DeskSelected", "value": bad_val,
+        }
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(tsv_file, [delta], cfg, paths, language="de", fingerprint=fp_before)
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (bad_val, exc_info.value.error_code)
+        raw_after, _, _, rows_after, fp_after, _, _ = _step724_p3_independent_read(tsv_file)
+        assert raw_after == raw_before and fp_after == fp_before and rows_after[0][6] == "1"
+
+        if idx == 0:
+            deltas_file = sub / "f2_cli.json"
+            deltas_file.write_text(json.dumps([delta]), encoding="utf-8")
+            rc, _out, _err, parsed = _step724_p3_run_cli_edit_save(
+                cfg_path, deltas_file, zid, "de", tsv_file, sub / "cli_tmp"
+            )
+            assert rc != 0 and parsed.get("error_code") == "INVALID_PAYLOAD", (rc, parsed)
+            assert tsv_file.read_bytes() == raw_before
+
+
+def test_save_admission_f1_f2_tsv_valid_controls(tmp_path: Path) -> None:
+    """F1/F2 TSV positive controls: valid selection clears/sets, empty translation, and valid rename."""
+    _cfg_path, cfg, paths, tsv_file, _zid = _save_admission_seed_haus_baum_tsv(tmp_path, "20261228101300")
+    _, _, _, _, fp, _, _ = _step724_p3_independent_read(tsv_file)
+    res_clear = desk.core_edit_save(
+        tsv_file,
+        [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "DeskSelected", "value": "",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordDestination", "value": "",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": "Heim",
+            },
+        ],
+        cfg,
+        paths,
+        language="de",
+        fingerprint=fp,
+    )
+    assert res_clear["status"] == "success"
+    _, _, _, rows_after, fp_after, _, _ = _step724_p3_independent_read(tsv_file)
+    assert res_clear["fingerprint"] == fp_after
+    assert rows_after[0][4:7] == ["Heim", "", ""]
+    assert rows_after[1][4:7] == ["Baum", "derevo", "0"]
+
+
+def test_save_admission_f7_tsv_unicode_boundary_consecutive_rename(tmp_path: Path) -> None:
+    """F7 TSV: Leading U+FEFF and U+0085 normalize cleanly so the next rename targeting Heim succeeds."""
+    for idx, padded in enumerate(("\ufeffHeim", "\u0085Heim", " Heim ")):
+        sub = tmp_path / f"f7_tsv_{idx}"
+        _cfg_path, cfg, paths, tsv_file, _zid = _save_admission_seed_haus_baum_tsv(sub, f"202612281017{idx:02d}")
+        _, _, _, _, fp0, _, _ = _step724_p3_independent_read(tsv_file)
+        res1 = desk.core_edit_save(
+            tsv_file,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": padded,
+            }],
+            cfg,
+            paths,
+            language="de",
+            fingerprint=fp0,
+        )
+        _, _, _, rows1, fp1, _, _ = _step724_p3_independent_read(tsv_file)
+        assert res1["fingerprint"] == fp1
+        assert rows1[0][4] == "Heim", (ascii(padded), ascii(rows1[0][4]))
+        assert rows1[1][4] == "Baum"
+
+        res2 = desk.core_edit_save(
+            tsv_file,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                "column": "WordSource", "value": "Villa",
+            }],
+            cfg,
+            paths,
+            language="de",
+            fingerprint=fp1,
+        )
+        _, _, _, rows2, fp2, _, _ = _step724_p3_independent_read(tsv_file)
+        assert res2["fingerprint"] == fp2
+        assert [rows2[0][4], rows2[1][4]] == ["Villa", "Baum"]
+
+
+def test_save_admission_f8_tsv_duplicate_ordinary_assignment_rejected(tmp_path: Path) -> None:
+    """F8 TSV: Duplicate ordinary text assignments to one resolved row fail atomically with INVALID_PAYLOAD."""
+    for idx, second_val in enumerate(("Hof", "Heim")):
+        sub = tmp_path / f"f8_tsv_{idx}"
+        _cfg_path, cfg, paths, tsv_file, _zid = _save_admission_seed_haus_baum_tsv(sub, f"202612281018{idx:02d}")
+        raw_before, _, _, _, fp_before, _, _ = _step724_p3_independent_read(tsv_file)
+        batch = [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": "Heim",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": second_val,
+            },
+        ]
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(tsv_file, batch, cfg, paths, language="de", fingerprint=fp_before)
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert tsv_file.read_bytes() == raw_before
+
+
+def test_save_admission_f9_tsv_non_string_types_control(tmp_path: Path) -> None:
+    """F9 TSV positive control: TSV already rejects boolean and object values for text fields with INVALID_PAYLOAD."""
+    for idx, (col, bad_val) in enumerate((("WordSource", False), ("WordSource", {}), ("WordDestination", {}))):
+        sub = tmp_path / f"f9_tsv_ctrl_{idx}"
+        cfg_path, cfg, paths, tsv_file, zid = _save_admission_seed_haus_baum_tsv(sub, f"202612281019{idx:02d}")
+        raw_before, _, _, _, fp_before, _, _ = _step724_p3_independent_read(tsv_file)
+        delta = {
+            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+            "column": col, "value": bad_val,
+        }
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(tsv_file, [delta], cfg, paths, language="de", fingerprint=fp_before)
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD
+        assert tsv_file.read_bytes() == raw_before
+
+        if idx == 0:
+            deltas_file = sub / "f9_cli.json"
+            deltas_file.write_text(json.dumps([delta]), encoding="utf-8")
+            rc, _out, _err, parsed = _step724_p3_run_cli_edit_save(
+                cfg_path, deltas_file, zid, "de", tsv_file, sub / "cli_tmp"
+            )
+            assert rc != 0 and parsed.get("error_code") == "INVALID_PAYLOAD"
+            assert tsv_file.read_bytes() == raw_before
+
+
+def test_save_admission_f9_tsv_null_value_returns_invalid_payload(tmp_path: Path) -> None:
+    """F9 TSV: Explicit null value on a text field returns INVALID_PAYLOAD (not INVALID_STATE)."""
+    _cfg_path, cfg, paths, tsv_file, _zid = _save_admission_seed_haus_baum_tsv(tmp_path, "20261228101999")
+    raw_before, _, _, _, fp_before, _, _ = _step724_p3_independent_read(tsv_file)
+    delta = {
+        "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+        "column": "WordSource", "value": None,
+    }
+    with pytest.raises(StructuredError) as exc_info:
+        desk.core_edit_save(tsv_file, [delta], cfg, paths, language="de", fingerprint=fp_before)
+    assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD
+    assert tsv_file.read_bytes() == raw_before

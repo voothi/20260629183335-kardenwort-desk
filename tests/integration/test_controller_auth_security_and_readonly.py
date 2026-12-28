@@ -9892,3 +9892,243 @@ def test_step724_snapshot_r4_worktree_mixed_attempt_rehearsal_and_drift_controls
     tag_res = sc.verify_coordinated_snapshot_tag(drift_tag, rec_paths_15, approved_15)
     assert tag_res["ok"] is False and tag_res["members_matched"] == 14 and tag_res["step8_unlocked"] is False
     assert any("kardenwort-desk" in line for line in tag_res["reconciliation_list"])
+
+
+def _run_save_history_node_script(js_body: str) -> dict[str, Any]:
+    wrapper = (
+        "'use strict';\n"
+        "const assert = require('assert');\n"
+        "const fs = require('fs');\n"
+        "const vm = require('vm');\n"
+        "function deepFreeze(obj) {\n"
+        "  if (!obj || typeof obj !== 'object') return obj;\n"
+        "  Object.freeze(obj);\n"
+        "  for (const k of Object.keys(obj)) deepFreeze(obj[k]);\n"
+        "  return obj;\n"
+        "}\n"
+        "function plain(val) { return JSON.parse(JSON.stringify(val)); }\n"
+        "const ctx = { window: {} };\n"
+        "vm.runInNewContext(fs.readFileSync('web/js/features/save-history-deletions.js', 'utf8'), ctx);\n"
+        "vm.runInNewContext(fs.readFileSync('web/js/features/save-history.js', 'utf8'), ctx);\n"
+        "const sh = ctx.window.SaveHistory;\n"
+        + js_body
+    )
+    proc = subprocess.run(
+        ["node", "-e", wrapper],
+        cwd=ROOT_DIR,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"Node SaveHistory contract failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
+    return json.loads(proc.stdout)
+
+
+def test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace() -> None:
+    """F1/F7 pure SaveHistory: Empty and Unicode whitespace (including U+FEFF and U+0085) trim/reject consistently."""
+    res = _run_save_history_node_script(
+        r"""
+const base = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: 'WordSource' };
+for (const bad of ['', '   ', '\ufeff', '\u0085', '\u00a0']) {
+  assert.strictEqual(sh.normalizeLemma(bad), '', 'normalizeLemma must empty whitespace ' + JSON.stringify(bad));
+  assert.throws(
+    () => sh.applySaveAcknowledgement(
+      { acknowledgedValues: {}, historyStack: [], historyIndex: 0 },
+      [Object.assign({}, base, { value: bad })],
+      { lemmaColName: 'WordSource' }
+    ),
+    /non-empty lemma/i,
+    'applySaveAcknowledgement must reject ' + JSON.stringify(bad)
+  );
+}
+assert.strictEqual(sh.normalizeLemma('\ufeffHeim'), 'heim');
+assert.strictEqual(sh.normalizeLemma('\u0085Heim'), 'heim');
+assert.strictEqual(sh.normalizeLemma('\u00a0Heim\u0085'), 'heim');
+process.stdout.write(JSON.stringify({ ok: true }));
+"""
+    )
+    assert res == {"ok": True}
+
+
+def test_save_admission_f3_f5_pure_history_scoped_rejection_transitions() -> None:
+    """F3-F5 pure SaveHistory (D6): Scoped rejection preserves prior Undo, later drafts, valid fields & re-entry."""
+    res = _run_save_history_node_script(
+        r"""
+assert.strictEqual(typeof sh.applySaveRejection, 'function', 'SaveHistory.applySaveRejection must exist (D6)');
+const opts = deepFreeze({ lemmaColName: 'WordSource' });
+
+// Seed confirmed bei -> neben
+const act0 = deepFreeze({
+  type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+  column: 'WordSource', oldValue: 'bei', newValue: 'neben', targetLemma: 'bei',
+});
+const ack0 = sh.recordIntent({}, act0, true, true);
+const confirmed = sh.applySaveAcknowledgement(
+  { acknowledgedValues: ack0, historyStack: [act0], historyIndex: 0 },
+  [{ row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'bei', column: 'WordSource', value: 'neben' }],
+  opts
+);
+assert.deepStrictEqual(plain(confirmed.pendingDeltas), []);
+
+// Case 1 (F5): Isolated rejection of neben -> der reverts to neben and keeps earlier bei -> neben Undo intact
+const actDer = deepFreeze({
+  type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+  column: 'WordSource', oldValue: 'neben', newValue: 'der', targetLemma: 'neben',
+});
+const ackDer = sh.recordIntent(confirmed.acknowledgedValues, actDer, true, true);
+const snapDer = deepFreeze([
+  { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'neben', column: 'WordSource', value: 'der' },
+]);
+const rejIsolated = sh.applySaveRejection(
+  deepFreeze({ acknowledgedValues: ackDer, historyStack: [confirmed.historyStack[0], actDer], historyIndex: 1 }),
+  snapDer,
+  deepFreeze({ lemmaColName: 'WordSource', submittedHistoryIndex: 1 })
+);
+assert.deepStrictEqual(plain(rejIsolated.pendingDeltas), []);
+assert.strictEqual(rejIsolated.historyStack.length, 1);
+assert.strictEqual(rejIsolated.historyIndex, 0);
+const undoBei = sh.recordIntent(rejIsolated.acknowledgedValues, rejIsolated.historyStack[0], false, false);
+assert.deepStrictEqual(plain(sh.pendingDeltas(undoBei)).map((d) => [d.target_lemma, d.value]), [['neben', 'bei']]);
+
+// Case 2 (F3 + F5): Newer edit nahe arrives before rejection of der -> nahe survives, Undo goes neben -> bei
+const actNahe = deepFreeze({
+  type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+  column: 'WordSource', oldValue: 'der', newValue: 'nahe', targetLemma: 'neben',
+});
+const ackNahe = sh.recordIntent(ackDer, actNahe, true, true);
+const rejDelayed = sh.applySaveRejection(
+  deepFreeze({
+    acknowledgedValues: ackNahe,
+    historyStack: [confirmed.historyStack[0], actDer, actNahe],
+    historyIndex: 2,
+  }),
+  snapDer,
+  deepFreeze({ lemmaColName: 'WordSource', submittedHistoryIndex: 1 })
+);
+assert.deepStrictEqual(plain(rejDelayed.pendingDeltas).map((d) => [d.target_lemma, d.value]), [['neben', 'nahe']]);
+assert.strictEqual(rejDelayed.historyStack.length, 2);
+assert.strictEqual(rejDelayed.historyIndex, 1);
+assert.strictEqual(rejDelayed.historyStack[1].oldValue, 'neben');
+assert.strictEqual(rejDelayed.historyStack[1].newValue, 'nahe');
+const undoToNeben = sh.recordIntent(rejDelayed.acknowledgedValues, rejDelayed.historyStack[1], false, false);
+assert.deepStrictEqual(plain(sh.pendingDeltas(undoToNeben)), []);
+const undoToBei = sh.recordIntent(undoToNeben, rejDelayed.historyStack[0], false, false);
+assert.deepStrictEqual(plain(sh.pendingDeltas(undoToBei)).map((d) => [d.target_lemma, d.value]), [['neben', 'bei']]);
+
+// Case 3 (F4): Mixed batch with valid translation + colliding lemma preserves valid translation on lemma rejection
+const actTrans = deepFreeze({
+  type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+  column: 'WordDestination', oldValue: 'u', newValue: 'valid translation', targetLemma: 'neben',
+});
+const ackMixed1 = sh.recordIntent(confirmed.acknowledgedValues, actTrans, true, true);
+const ackMixed2 = sh.recordIntent(ackMixed1, actDer, true, true);
+const snapMixed = deepFreeze([
+  {
+    row_id: 0, sentence_idx: 1, token_order: 0,
+    target_lemma: 'neben', column: 'WordDestination', value: 'valid translation',
+  },
+  { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'neben', column: 'WordSource', value: 'der' },
+]);
+const rejMixed = sh.applySaveRejection(
+  deepFreeze({
+    acknowledgedValues: ackMixed2,
+    historyStack: [confirmed.historyStack[0], actTrans, actDer],
+    historyIndex: 2,
+  }),
+  snapMixed,
+  deepFreeze({ lemmaColName: 'WordSource', submittedHistoryIndex: 2, rejectedDeltas: [snapMixed[1]] })
+);
+assert.deepStrictEqual(
+  plain(rejMixed.pendingDeltas).map((d) => [d.column, d.value]),
+  [['WordDestination', 'valid translation']]
+);
+assert.strictEqual(rejMixed.historyStack.length, 2);
+assert.strictEqual(rejMixed.historyIndex, 1);
+
+// Case 4 (D6 rule 3): Ambiguous multi-item rejection without identified target retains batch for correction
+const rejAmbig = sh.applySaveRejection(
+  deepFreeze({
+    acknowledgedValues: ackMixed2,
+    historyStack: [confirmed.historyStack[0], actTrans, actDer],
+    historyIndex: 2,
+  }),
+  snapMixed,
+  deepFreeze({ lemmaColName: 'WordSource', submittedHistoryIndex: 2 })
+);
+assert.strictEqual(rejAmbig.pendingDeltas.length, 2);
+
+// Case 5 (D6 rule 4): Same-value re-entry (neben -> der -> nahe -> der) does not erase newer intent
+const actBackDer = deepFreeze({
+  type: 'edit', rowId: 0, sentenceIdx: 1, tokenOrder: 0,
+  column: 'WordSource', oldValue: 'nahe', newValue: 'der', targetLemma: 'neben',
+});
+const ackBackDer = sh.recordIntent(ackNahe, actBackDer, true, true);
+const rejReentry = sh.applySaveRejection(
+  deepFreeze({
+    acknowledgedValues: ackBackDer,
+    historyStack: [confirmed.historyStack[0], actDer, actNahe, actBackDer],
+    historyIndex: 3,
+  }),
+  snapDer,
+  deepFreeze({ lemmaColName: 'WordSource', submittedHistoryIndex: 1 })
+);
+assert.deepStrictEqual(plain(rejReentry.pendingDeltas).map((d) => [d.target_lemma, d.value]), [['neben', 'der']]);
+assert.strictEqual(rejReentry.historyStack.length, 3);
+
+process.stdout.write(JSON.stringify({ ok: true, cases: 5 }));
+"""
+    )
+    assert res == {"ok": True, "cases": 5}
+
+
+def test_save_admission_f8_pure_history_duplicate_snapshot_control() -> None:
+    """F8 pure SaveHistory control: applySaveAcknowledgement already rejects duplicate assignments in a snapshot."""
+    res = _run_save_history_node_script(
+        r"""
+const d1 = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: 'WordSource', value: 'Heim' };
+const d2 = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: 'WordSource', value: 'Hof' };
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    { acknowledgedValues: {}, historyStack: [], historyIndex: 0 },
+    [d1, d2],
+    { lemmaColName: 'WordSource' }
+  ),
+  /duplicate/i
+);
+const t1 = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: 'WordDestination', value: 'a' };
+const t2 = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: 'WordDestination', value: 'b' };
+assert.throws(
+  () => sh.applySaveAcknowledgement(
+    { acknowledgedValues: {}, historyStack: [], historyIndex: 0 },
+    [t1, t2],
+    { lemmaColName: 'WordSource' }
+  ),
+  /duplicate/i
+);
+process.stdout.write(JSON.stringify({ ok: true }));
+"""
+    )
+    assert res == {"ok": True}
+
+
+def test_save_admission_f9_pure_history_non_string_lemma_rejected() -> None:
+    """F9 pure SaveHistory: applySaveAcknowledgement rejects non-string lemma values (boolean, object, number)."""
+    res = _run_save_history_node_script(
+        r"""
+const base = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: 'WordSource' };
+for (const bad of [false, {}, 123, null]) {
+  assert.throws(
+    () => sh.applySaveAcknowledgement(
+      { acknowledgedValues: {}, historyStack: [], historyIndex: 0 },
+      [Object.assign({}, base, { value: bad })],
+      { lemmaColName: 'WordSource' }
+    ),
+    /string|lemma/i,
+    'applySaveAcknowledgement must reject non-string lemma ' + JSON.stringify(bad)
+  );
+}
+process.stdout.write(JSON.stringify({ ok: true }));
+"""
+    )
+    assert res == {"ok": True}

@@ -1140,3 +1140,428 @@ def test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_se
         ), p_remount
     finally:
         e2e_page.unroute("**/session/save")
+
+
+def _seed_beim_save_admission(e2e_world: E2EWorld, zid: str) -> None:
+    e2e_world.seed_session(
+        zid,
+        "Beim Haus.\nDer Baum.",
+        [
+            [
+                "0", "Beim", "bei", "bei", "у", "/baɪ/", "Prep",
+                "prep.", "", "1", "Beim Haus.", "У дома.", "0",
+            ],
+            [
+                "0", "Beim", "der", "der", "этот", "/deːɐ̯/", "Art",
+                "art.", "m", "1", "Beim Haus.", "У дома.", "0",
+            ],
+            [
+                "0", "Baum", "Baum", "Baum", "дерево", "/baʊm/", "Noun|Sg",
+                "n.", "m", "2", "Der Baum.", "Дерево.", "0",
+            ],
+        ],
+        row_provenances={0: "google", 1: "google", 2: "google"},
+    )
+
+
+def _wait_save_idle(page) -> None:
+    page.wait_for_function(
+        "() => { const b = document.querySelector('[data-testid=\"kw-btn-save\"]'); "
+        "return !!b && b.textContent.indexOf('Saving') === -1; }"
+    )
+
+
+def test_save_admission_f1_ui_empty_and_whitespace_lemma_blocked_and_correctable(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F1 UI: Blank/whitespace lemma is never saved to storage; Escape cancels cleanly and correction saves."""
+    zid = e2e_world.seed_two_sentence_session("20261228060401")
+    e2e_world.open_desk(e2e_page, zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+    bounds_initial = _measure_save_toolbar_bounds(e2e_page)
+
+    sent_batches: list[list[dict]] = []
+
+    def _record_and_continue(route):
+        body = route.request.post_data_json or {}
+        sent_batches.append(list(body.get("deltas") or []))
+        route.continue_()
+
+    e2e_page.route("**/session/save", _record_and_continue)
+    try:
+        # 1. Clear lemma to empty string -> must NOT submit invalid lemma or mutate SQLite
+        lemma_cell.dblclick()
+        editor = e2e_page.get_by_test_id("kw-cell-editor")
+        expect(editor).to_be_visible()
+        editor.fill("")
+        e2e_page.keyboard.press("Enter")
+        if not save_btn.is_disabled():
+            save_btn.click()
+            _wait_save_idle(e2e_page)
+
+        bad_sent = [
+            d for batch in sent_batches for d in batch
+            if d.get("column") == "WordSource" and not str(d.get("value") or "").strip()
+        ]
+        assert bad_sent == [], f"Invalid empty lemma was dispatched to /session/save: {bad_sent}"
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Haus", "Baum"]
+
+        # Escape cancels invalid draft without phantom Undo entry
+        if editor.count() > 0:
+            e2e_page.keyboard.press("Escape")
+            expect(editor).to_have_count(0)
+        expect(lemma_cell).to_have_text("Haus")
+        assert e2e_page.evaluate("() => window.isDirty()") is False
+        _assert_toolbar_bounds_stable(bounds_initial, _measure_save_toolbar_bounds(e2e_page), "f1-after-cancel")
+
+        # 2. Whitespace-only lemma -> still blocked; correcting directly to Heim persists cleanly + Undo/Redo works
+        lemma_cell.dblclick()
+        expect(editor).to_be_visible()
+        editor.fill("   ")
+        e2e_page.keyboard.press("Enter")
+        if not save_btn.is_disabled():
+            save_btn.click()
+            _wait_save_idle(e2e_page)
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Haus", "Baum"]
+
+        if editor.count() > 0:
+            editor.fill("Heim")
+            e2e_page.keyboard.press("Enter")
+            expect(editor).to_have_count(0)
+        else:
+            _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+        expect(lemma_cell).to_have_text("Heim")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        expect(save_btn).to_be_disabled()
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+
+        _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+        expect(lemma_cell).to_have_text("Haus")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Haus", "Baum"]
+
+        _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+        expect(lemma_cell).to_have_text("Heim")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+
+def test_save_admission_f1_ui_valid_rename_and_empty_translation_control(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F1 UI positive control: Valid lemma rename and explicit empty translation clear commit and survive reload."""
+    zid = e2e_world.seed_two_sentence_session("20261228060402")
+    e2e_world.open_desk(e2e_page, zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    expect(save_btn).to_be_disabled()
+    words = _sorted_words(e2e_world, zid)
+    assert [(w["lemma"], w["word_destination"]) for w in words] == [("Heim", ""), ("Baum", "дерево")]
+
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Heim")
+    expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("")
+
+
+def test_save_admission_f3_f5_ui_isolated_collision_preserves_prior_undo(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F5 UI: Isolated colliding rename rejects cleanly without destroying earlier saved bei -> neben Undo."""
+    zid = "20261228060403"
+    _seed_beim_save_admission(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    bei_lemma = e2e_page.get_by_test_id("kw-cell-lemma").nth(0)
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "neben", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    expect(save_btn).to_be_disabled()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["neben", "der", "Baum"]
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 400):
+        save_btn.click()
+    _wait_save_idle(e2e_page)
+    expect(bei_lemma).to_have_text("neben")
+    assert e2e_page.evaluate("() => window.isDirty()") is False
+    assert _pending_deltas(e2e_page) == []
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["neben", "der", "Baum"]
+
+    # Earlier confirmed rename bei -> neben MUST remain undoable
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(bei_lemma).to_have_text("bei")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    p_undo = _pending_deltas(e2e_page)
+    assert len(p_undo) == 1 and p_undo[0].get("target_lemma") == "neben" and p_undo[0]["value"] == "bei"
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["bei", "der", "Baum"]
+
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(bei_lemma).to_have_text("neben")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["neben", "der", "Baum"]
+
+
+def test_save_admission_f3_f5_ui_delayed_collision_preserves_newer_draft_and_undo(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F3 + F5 UI: Delayed real 400 keeps newer draft nahe pending against neben; two Undos step neben -> bei."""
+    zid = "20261228060404"
+    _seed_beim_save_admission(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    bei_lemma = e2e_page.get_by_test_id("kw-cell-lemma").nth(0)
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "neben", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    expect(save_btn).to_be_disabled()
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    held: list = []
+    e2e_page.route("**/session/save", lambda route: held.append(route))
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held, 1)
+        resp_400 = held[0].fetch()
+        assert resp_400.status == 400
+
+        # Enter newer valid edit before releasing the real 400 response
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "nahe", row_index=0)
+        expect(bei_lemma).to_have_text("nahe")
+
+        held[0].fulfill(response=resp_400)
+        _wait_save_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # Newer draft nahe must survive and stay pending against confirmed neben
+    expect(bei_lemma).to_have_text("nahe")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    pending = _pending_deltas(e2e_page)
+    assert len(pending) == 1 and pending[0].get("target_lemma") == "neben" and pending[0]["value"] == "nahe", pending
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["neben", "der", "Baum"]
+
+    # Two Undo steps: nahe -> neben (never resurrecting rejected der!), then neben -> bei
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(bei_lemma).to_have_text("neben")
+    assert e2e_page.evaluate("() => window.isDirty()") is False
+    assert _pending_deltas(e2e_page) == []
+
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(bei_lemma).to_have_text("bei")
+    p_undo2 = _pending_deltas(e2e_page)
+    assert len(p_undo2) == 1 and p_undo2[0].get("target_lemma") == "neben" and p_undo2[0]["value"] == "bei"
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["bei", "der", "Baum"]
+
+    # Redo back to neben then nahe and persist
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(bei_lemma).to_have_text("neben")
+    _press_history_shortcut_outside_editor(e2e_page, "Control+y")
+    expect(bei_lemma).to_have_text("nahe")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["nahe", "der", "Baum"]
+
+
+def test_save_admission_f3_f5_ui_mixed_batch_preserves_valid_translation_and_undo(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F4 + F5 UI: Colliding rename batched with valid translation preserves valid translation draft and prior Undo."""
+    zid = "20261228060405"
+    _seed_beim_save_admission(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    bei_lemma = e2e_page.get_by_test_id("kw-cell-lemma").nth(0)
+    bei_trans = e2e_page.get_by_test_id("kw-cell-translation").nth(0)
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "neben", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    expect(save_btn).to_be_disabled()
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "рядом-валидный", row_index=0)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "der", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 400):
+        save_btn.click()
+    _wait_save_idle(e2e_page)
+
+    # Valid translation MUST survive rejection of the colliding lemma; storage unchanged
+    expect(bei_trans).to_have_text("рядом-валидный")
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    pending = _pending_deltas(e2e_page)
+    assert any(
+        d.get("column") == "WordDestination" and d.get("value") == "рядом-валидный"
+        for d in pending
+    ), f"Valid translation draft erased by atomic rejection: {pending}"
+    assert [(w["lemma"], w["word_destination"]) for w in _sorted_words(e2e_world, zid)] == [
+        ("neben", "у"),
+        ("der", "этот"),
+        ("Baum", "дерево"),
+    ]
+
+    # If the ambiguous batch kept der in lemma cell, correct lemma to neben before deliberate retry
+    if bei_lemma.inner_text().strip() != "neben":
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "neben", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    expect(save_btn).to_be_disabled()
+    assert [(w["lemma"], w["word_destination"]) for w in _sorted_words(e2e_world, zid)] == [
+        ("neben", "рядом-валидный"),
+        ("der", "этот"),
+        ("Baum", "дерево"),
+    ]
+
+    # Earlier confirmed rename bei -> neben stays reachable after undoing the translation
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(bei_trans).to_have_text("у")
+    _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+    expect(bei_lemma).to_have_text("bei")
+
+
+def test_save_admission_f6_ui_lost_rename_reply_reconciles_before_retry(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F6 UI: Committed rename with dropped 200 reconciles against durable Heim before saving newer Villa."""
+    zid = e2e_world.seed_two_sentence_session("20261228060406")
+    e2e_world.open_desk(e2e_page, zid)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    held: list = []
+    e2e_page.route("**/session/save", lambda route: held.append(route))
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held, 1)
+        resp_ok = held[0].fetch()
+        assert resp_ok.status == 200
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Heim", "Baum"]
+        # Drop ONLY response delivery to the browser
+        held[0].abort("failed")
+        _wait_save_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+    expect(save_btn).to_be_enabled()
+
+    # Enter newer spelling Villa while previous rename reply was lost
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+    expect(lemma_cell).to_have_text("Villa")
+
+    follow_saves: list[tuple[int, list[dict]]] = []
+
+    def _observe_follow_save(route):
+        body = route.request.post_data_json or {}
+        resp = route.fetch()
+        follow_saves.append((resp.status, list(body.get("deltas") or [])))
+        route.fulfill(response=resp)
+
+    e2e_page.route("**/session/save", _observe_follow_save)
+    try:
+        # First deliberate Save reconciles durable Heim (must NOT blindly target stale Haus -> 404)
+        save_btn.click()
+        _wait_save_idle(e2e_page)
+        stale_404s = [
+            (st, ds) for st, ds in follow_saves
+            if st == 404 or any(d.get("target_lemma") == "Haus" for d in ds)
+        ]
+        assert stale_404s == [], f"Blind stale retry targeted Haus after lost rename reply: {stale_404s}"
+
+        # If reconciliation adopted Heim and left remaining Villa pending for intentional Save, click once more
+        if e2e_page.evaluate("() => window.isDirty()") is True:
+            rebased = _pending_deltas(e2e_page)
+            assert len(rebased) == 1 and rebased[0].get("target_lemma") == "Heim" and rebased[0]["value"] == "Villa"
+            with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+                save_btn.click()
+            _wait_save_idle(e2e_page)
+
+        assert any(
+            st == 200 and any(d.get("target_lemma") == "Heim" and d.get("value") == "Villa" for d in ds)
+            for st, ds in follow_saves
+        ), f"Expected confirmed Save targeting Heim -> Villa, saw: {follow_saves}"
+        expect(save_btn).to_be_disabled()
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Villa", "Baum"]
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Villa")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+
+def test_save_admission_f7_ui_ufeff_and_u0085_consecutive_rename(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F7 UI: Pasting actual U+FEFF or U+0085 before Heim allows immediate consecutive rename to Villa without 404."""
+    for idx, padded in enumerate(("\ufeffHeim", "\u0085Heim")):
+        zid = e2e_world.seed_two_sentence_session(f"2026122806041{idx}")
+        e2e_world.open_desk(e2e_page, zid)
+        save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", padded)
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r1_info:
+            save_btn.click()
+        assert r1_info.value.status == 200, (ascii(padded), r1_info.value.status)
+        expect(save_btn).to_be_disabled()
+        words1 = _sorted_words(e2e_world, zid)
+        assert [w["lemma"] for w in words1] == ["Heim", "Baum"], (ascii(padded), [ascii(w["lemma"]) for w in words1])
+
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url) as r2_info:
+            save_btn.click()
+        req2_deltas = (r2_info.value.request.post_data_json or {}).get("deltas") or []
+        assert r2_info.value.status == 200, (ascii(padded), r2_info.value.status, req2_deltas)
+        assert req2_deltas and req2_deltas[0].get("target_lemma") == "Heim"
+        expect(save_btn).to_be_disabled()
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Villa", "Baum"]
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Villa")
+
+
+def test_save_admission_f7_ui_plain_and_space_controls(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F7 UI positive controls: Plain Heim and ordinary ASCII space-padded Heim support consecutive rename to Villa."""
+    for idx, text_val in enumerate(("Heim", " Heim ")):
+        zid = e2e_world.seed_two_sentence_session(f"2026122806042{idx}")
+        e2e_world.open_desk(e2e_page, zid)
+        save_btn = e2e_page.get_by_test_id("kw-btn-save")
+
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", text_val)
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        expect(save_btn).to_be_disabled()
+
+        _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200) as r2_info:
+            save_btn.click()
+        req2_deltas = (r2_info.value.request.post_data_json or {}).get("deltas") or []
+        assert req2_deltas and req2_deltas[0].get("target_lemma") == "Heim"
+        expect(save_btn).to_be_disabled()
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid)] == ["Villa", "Baum"]

@@ -8131,3 +8131,226 @@ def test_step723_phase8a_spec_w1_code3_code4_overview_direct_adapter_and_router_
     with db.get_connection(read_only=True) as conn:
         fb_snap = ControllerRequestHandler._read_sqlite_download_snapshot(db, wrapper, beim_zid, conn)
     assert fb_snap["overview_selection_coords"] == expected_entries
+
+
+def _save_admission_seed_haus_baum_sqlite(tmp_path: Path, zid: str = "20261228100101"):
+    cfg, paths, adapter, db_path = _step722_make_sqlite_env(tmp_path)
+    _step722_seed_owner(
+        adapter,
+        zid,
+        [(1, 0, "Haus", "dom", 1), (2, 0, "Baum", "derevo", 0)],
+    )
+    assert adapter.update_word_selection(zid, 0, 0, True, target_sentence_idx=1, overview=True) is True
+    return cfg, paths, adapter, db_path, zid
+
+
+def test_save_admission_f1_sqlite_blank_and_whitespace_lemma_rejected(tmp_path: Path) -> None:
+    """F1 SQLite: Clearing or whitespace-only lemma without Delete fails atomically with INVALID_PAYLOAD."""
+    for idx, bad_val in enumerate(("", "   ", "\ufeff", "\u0085", "\u00a0")):
+        sub = tmp_path / f"f1_{idx}"
+        sub.mkdir()
+        cfg, paths, _adapter, db_path, zid = _save_admission_seed_haus_baum_sqlite(sub, f"202612281001{idx:02d}")
+        before_words = _step724_cold_full_words(db_path, zid)
+        before_ov = _step724_cold_overview_entries(db_path, zid)
+
+        batch = [
+            {
+                "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                "column": "WordDestination", "value": "should-rollback",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": bad_val,
+            },
+        ]
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(zid, batch, cfg, paths, language="de")
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (bad_val, exc_info.value.error_code)
+        assert _step724_cold_full_words(db_path, zid) == before_words
+        assert _step724_cold_overview_entries(db_path, zid) == before_ov
+
+
+def test_save_admission_f2_sqlite_invalid_selection_preserves_selected(tmp_path: Path) -> None:
+    """F2 SQLite: Unknown text, unsupported numbers, whitespace, and non-scalar selection writes fail closed."""
+    invalid_values: list[Any] = ["oops", 2, -1, 1.0, "   ", [], {}, None]
+    for idx, bad_val in enumerate(invalid_values):
+        sub = tmp_path / f"f2_{idx}"
+        sub.mkdir()
+        cfg, paths, _adapter, db_path, zid = _save_admission_seed_haus_baum_sqlite(sub, f"202612281002{idx:02d}")
+        before_words = _step724_cold_full_words(db_path, zid)
+        before_ov = _step724_cold_overview_entries(db_path, zid)
+        assert before_words[0]["selected"] == 1 and before_words[1]["selected"] == 0
+
+        delta = {
+            "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+            "column": "DeskSelected", "value": bad_val,
+        }
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(zid, [delta], cfg, paths, language="de")
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (bad_val, exc_info.value.error_code)
+        after_words = _step724_cold_full_words(db_path, zid)
+        assert after_words == before_words
+        assert after_words[0]["selected"] == 1
+        assert _step724_cold_overview_entries(db_path, zid) == before_ov
+
+
+def test_save_admission_f1_f2_sqlite_valid_controls(tmp_path: Path) -> None:
+    """F1/F2 SQLite positive controls: valid selection domain, empty translation clear, and valid rename."""
+    cfg, paths, _adapter, db_path, zid = _save_admission_seed_haus_baum_sqlite(tmp_path, "20261228100300")
+    for clear_val in ("", 0, False, "0", "false", " FALSE "):
+        desk.core_edit_save(
+            zid,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "DeskSelected", "value": clear_val,
+            }],
+            cfg,
+            paths,
+            language="de",
+        )
+        words = _step724_cold_full_words(db_path, zid)
+        assert words[0]["selected"] == 0 and words[1]["selected"] == 0
+        desk.core_edit_save(
+            zid,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "DeskSelected", "value": "1",
+            }],
+            cfg,
+            paths,
+            language="de",
+        )
+        assert _step724_cold_full_words(db_path, zid)[0]["selected"] == 1
+
+    for set_val in (1, True, "1", "true", " TRUE "):
+        desk.core_edit_save(
+            zid,
+            [{
+                "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                "column": "DeskSelected", "value": set_val,
+            }],
+            cfg,
+            paths,
+            language="de",
+        )
+        assert _step724_cold_full_words(db_path, zid)[1]["selected"] == 1
+
+    desk.core_edit_save(
+        zid,
+        [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": "Heim",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordDestination", "value": "",
+            },
+        ],
+        cfg,
+        paths,
+        language="de",
+    )
+    final_words = _step724_cold_full_words(db_path, zid)
+    assert [(w["lemma"], w["word_destination"]) for w in final_words] == [("Heim", ""), ("Baum", "derevo")]
+
+
+def test_save_admission_f7_sqlite_unicode_boundary_consecutive_rename(tmp_path: Path) -> None:
+    """F7 SQLite: Leading U+FEFF and U+0085 normalize identically on write and subsequent target lookup."""
+    for idx, padded in enumerate(("\ufeffHeim", "\u0085Heim", " Heim ")):
+        sub = tmp_path / f"f7_{idx}"
+        sub.mkdir()
+        cfg, paths, _adapter, db_path, zid = _save_admission_seed_haus_baum_sqlite(sub, f"202612281007{idx:02d}")
+        res1 = desk.core_edit_save(
+            zid,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": "WordSource", "value": padded,
+            }],
+            cfg,
+            paths,
+            language="de",
+        )
+        assert res1["status"] == "success"
+        after_first = _step724_cold_full_words(db_path, zid)
+        assert after_first[0]["lemma"] == "Heim", (ascii(padded), ascii(after_first[0]["lemma"]))
+        assert after_first[1]["lemma"] == "Baum"
+
+        res2 = desk.core_edit_save(
+            zid,
+            [{
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Heim",
+                "column": "WordSource", "value": "Villa",
+            }],
+            cfg,
+            paths,
+            language="de",
+        )
+        assert res2["status"] == "success"
+        after_second = _step724_cold_full_words(db_path, zid)
+        assert [w["lemma"] for w in after_second] == ["Villa", "Baum"]
+
+
+def test_save_admission_f8_sqlite_duplicate_ordinary_assignment_rejected(tmp_path: Path) -> None:
+    """F8 SQLite: Repeated assignments to one resolved ordinary text cell fail atomically with INVALID_PAYLOAD."""
+    cases = [
+        ("differing", "WordSource", "Heim", "WordSource", "Hof"),
+        ("equal", "WordSource", "Heim", "WordSource", "Heim"),
+        ("alias", "WordSource", "Heim", "lemma", "Hof"),
+    ]
+    for idx, (label, col1, val1, col2, val2) in enumerate(cases):
+        sub = tmp_path / f"f8_{idx}"
+        sub.mkdir()
+        cfg, paths, _adapter, db_path, zid = _save_admission_seed_haus_baum_sqlite(sub, f"202612281008{idx:02d}")
+        before_words = _step724_cold_full_words(db_path, zid)
+        batch = [
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": col1, "value": val1,
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": col2, "value": val2,
+            },
+        ]
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(zid, batch, cfg, paths, language="de")
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (label, exc_info.value.error_code)
+        assert _step724_cold_full_words(db_path, zid) == before_words
+
+
+def test_save_admission_f9_sqlite_non_string_text_types_rejected(tmp_path: Path) -> None:
+    """F9 SQLite: Non-string lemma and translation values return INVALID_PAYLOAD without coercion or driver error."""
+    bad_cases: list[tuple[str, Any, bool]] = [
+        ("WordSource", False, False),
+        ("WordSource", False, True),
+        ("WordSource", {}, False),
+        ("WordSource", 123, False),
+        ("WordSource", None, False),
+        ("WordDestination", {}, False),
+        ("WordDestination", False, False),
+        ("WordDestination", ["a"], False),
+    ]
+    for idx, (col, bad_val, with_overview) in enumerate(bad_cases):
+        sub = tmp_path / f"f9_{idx}"
+        sub.mkdir()
+        cfg, paths, adapter, db_path = _step722_make_sqlite_env(sub)
+        zid = f"202612281009{idx:02d}"
+        _step722_seed_owner(adapter, zid, [(1, 0, "Haus", "dom", 1), (2, 0, "Baum", "derevo", 0)])
+        if with_overview:
+            assert adapter.update_word_selection(zid, 0, 0, True, target_sentence_idx=1, overview=True) is True
+        before_words = _step724_cold_full_words(db_path, zid)
+        batch = [
+            {
+                "row_id": 1, "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum",
+                "column": "WordDestination", "value": "must-not-commit",
+            },
+            {
+                "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                "column": col, "value": bad_val,
+            },
+        ]
+        with pytest.raises(StructuredError) as exc_info:
+            desk.core_edit_save(zid, batch, cfg, paths, language="de")
+        assert exc_info.value.error_code == ErrorCode.INVALID_PAYLOAD, (col, bad_val, exc_info.value.error_code)
+        assert _step724_cold_full_words(db_path, zid) == before_words
