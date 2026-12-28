@@ -193,6 +193,17 @@
         return Boolean(rest.coords[String(sentIdx) + ':' + String(delta.token_order)]);
     }
 
+    function saveHistDelOrderBatch(batch) {
+        var nonTrueDel = [];
+        var trueDel = [];
+        for (var i = 0; i < batch.length; i++) {
+            var item = batch[i];
+            if (item && item.column === '_delete' && item.value === true) trueDel.push(item);
+            else nonTrueDel.push(item);
+        }
+        return trueDel.length ? nonTrueDel.concat(trueDel) : batch;
+    }
+
     function saveHistDelPlanSaveBatch(allDeltas, onlyOccs, helpers) {
         var list = Array.isArray(allDeltas) ? allDeltas : [];
         var rest = saveHistDelCollectRestoring(list, helpers);
@@ -212,7 +223,7 @@
             }
         }
         return {
-            batch: batch,
+            batch: saveHistDelOrderBatch(batch),
             deferred: deferred,
             deferredOccs: deferredOccs,
             hasDeferred: deferred.length > 0

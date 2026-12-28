@@ -7,6 +7,7 @@
     'use strict';
 
     var _SEL_MEM_QUALIFIED_RE = /^(\d+:\d+):(.+)$/;
+    var _SEL_MEM_BOUNDARY_WS_RE = /^[\s\u0085\ufeff]+|[\s\u0085\ufeff]+$/g;
     var _SEL_MEM_HAS_OWN = Object.prototype.hasOwnProperty;
 
     function selMemNfcString(raw) {
@@ -15,11 +16,11 @@
     }
 
     function selMemVerbatimLemmaKey(raw) {
-        return selMemNfcString(raw).trim();
+        return selMemNfcString(raw).replace(_SEL_MEM_BOUNDARY_WS_RE, '');
     }
 
     function selMemNormalizeLemmaKey(raw) {
-        return selMemNfcString(raw).trim().toLowerCase();
+        return selMemVerbatimLemmaKey(raw).toLowerCase();
     }
 
     function selMemIsMissing(val) {

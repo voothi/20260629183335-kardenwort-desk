@@ -1221,6 +1221,7 @@ def test_e2e_07_step724_r2_rename_delete_undo_redo_chain_and_multi_delete(
             {
                 "row_id": 0, "token_order": 0, "sentence_idx": 1,
                 "column": "WordSource", "value": "Haus", "target_lemma": "Heim",
+                "word_id": orig_haus_id, "expected_value": "Heim",
             }
         ]
         after_undo_rename = sorted(e2e_world.get_words(zid), key=lambda w: w["sentence_index"])
@@ -2457,6 +2458,25 @@ def test_e2e_07_step724_r1e_r2a_native_capture_real_cli_and_persist_selection_br
     e2e_world.open_desk(e2e_page, zid_tsv)
     e2e_page.locator('[data-testid="kw-source-token"][data-lower-clean="haus"]').first.click()
     e2e_world.flush_pending_saves(e2e_page)
+    # Working-TSV renders carry no SQLite word_id (D9); strip SQLite-only word_id metadata to match a TSV render.
+    e2e_page.evaluate(
+        """() => {
+            document.querySelectorAll('#lemma-table tr[data-word-id]').forEach(tr => {
+                tr.removeAttribute('data-word-id');
+            });
+            document.querySelectorAll('#lemma-table tr[data-occurrence-targets]').forEach(tr => {
+                const tgts = JSON.parse(tr.getAttribute('data-occurrence-targets') || '[]');
+                tgts.forEach(t => { if (t) delete t.word_id; });
+                tr.setAttribute('data-occurrence-targets', JSON.stringify(tgts));
+            });
+            (window.WorkspaceTabs ? window.WorkspaceTabs.getCards() : []).forEach(c => {
+                (c.words || []).forEach(w => {
+                    delete w.word_id;
+                    (w.occurrence_targets || []).forEach(t => { if (t) delete t.word_id; });
+                });
+            });
+        }"""
+    )
     tsv_row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
     _step724_edit_cell(e2e_page, tsv_row0.get_by_test_id("kw-cell-lemma"), "Heim")
     e2e_page.get_by_test_id("kw-btn-delete").click()

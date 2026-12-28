@@ -550,7 +550,7 @@
         }
 
         function syncRowAttributes(oldTr, newTr) {
-            var attrs = ['class', 'data-selected', 'data-filter-hidden', 'data-occ', 'data-occurrence-targets', 'data-all-row-ids'];
+            var attrs = ['class', 'data-word-id', 'data-selected', 'data-filter-hidden', 'data-occ', 'data-occurrence-targets', 'data-all-row-ids'];
             for (var i = 0; i < attrs.length; i++) {
                 syncElementAttribute(oldTr, newTr, attrs[i]);
             }
@@ -870,6 +870,9 @@
                             wordObj.provenance = appRow.provenance;
                             rowMutated = true;
                         }
+                        if (appRow.word_id != null && /^[1-9][0-9]*$/.test(String(appRow.word_id)) && wordObj.word_id == null) {
+                            wordObj.word_id = Number(appRow.word_id);
+                        }
                         if (rowMutated) {
                             wordObj.row_html = null;
                         }
@@ -944,6 +947,9 @@
                     var posTitleAttr = posTooltip ? (' title="' + escapeHtml(posTooltip) + '"') : '';
                     var genTitleAttr = genTooltip ? (' title="' + escapeHtml(genTooltip) + '"') : '';
 
+                    var wordIdAttr = (wordObj.word_id != null && /^[1-9][0-9]*$/.test(String(wordObj.word_id)))
+                        ? (' data-word-id="' + escapeHtml(String(wordObj.word_id)) + '"')
+                        : '';
                     var occAttr = (wordObj.occurrence_data && typeof wordObj.occurrence_data === 'object' && Object.keys(wordObj.occurrence_data).length > 0)
                         ? (' data-occ="' + escapeHtml(JSON.stringify(wordObj.occurrence_data)) + '"')
                         : '';
@@ -951,7 +957,7 @@
                         ? (' data-occurrence-targets="' + escapeHtml(JSON.stringify(wordObj.occurrence_targets)) + '"') : '';
 
                     htmlParts.push(
-                        '<tr data-row-id="' + escapeHtml(rIdStr) + '"' + allIdsAttr + ' data-token-order="' + escapeHtml(tOrdStr) + '"' + occAttr + targetsAttr + ' data-sentence-idx="' + escapeHtml(String(wordObj.sentence_idx === undefined ? 1 : wordObj.sentence_idx)) + '" data-selected="' + selAttr + '" data-filter-hidden="' + (isSel ? '0' : '1') + '" data-testid="kw-lemma-row" class="' + escapeHtml(hlClass) + '">' +
+                        '<tr data-row-id="' + escapeHtml(rIdStr) + '"' + wordIdAttr + allIdsAttr + ' data-token-order="' + escapeHtml(tOrdStr) + '"' + occAttr + targetsAttr + ' data-sentence-idx="' + escapeHtml(String(wordObj.sentence_idx === undefined ? 1 : wordObj.sentence_idx)) + '" data-selected="' + selAttr + '" data-filter-hidden="' + (isSel ? '0' : '1') + '" data-testid="kw-lemma-row" class="' + escapeHtml(hlClass) + '">' +
                         '<td class="editable col-inflected" data-col="WordSourceInflectedForm" data-testid="kw-cell-inflected"' + infTitleAttr + '><div class="scrollable-cell">' + escapeHtml(wordObj.inflected || '') + '</div></td>' +
                         '<td class="editable col-lemma" data-col="WordSource" data-testid="kw-cell-lemma"' + lemTitleAttr + '><div class="scrollable-cell">' + escapeHtml(wordObj.lemma || '') + '</div></td>' +
                         '<td class="editable col-translation" data-col="WordDestination" data-testid="kw-cell-translation"' + provAttr + '><div class="scrollable-cell"' + provAttr + '>' + transDisplay + '</div></td>' +

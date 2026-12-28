@@ -482,6 +482,28 @@
         return groupSet;
     }
 
+    function syncCardWordsHighlightOnly(words, groupSet, nextCls) {
+        if (!Array.isArray(words)) return;
+        for (var idx = 0; idx < words.length; idx++) {
+            var word = words[idx];
+            if (word && groupSet[String(word.row_id)] && word.highlight_class !== nextCls) {
+                word.highlight_class = nextCls;
+                word.row_html = null;
+            }
+        }
+    }
+
+    function syncCardHighlightOnly(targetOrIds, isPaired, getRowGroupIdsFn) {
+        var tabs = w ? w.WorkspaceTabs : null;
+        var cards = (tabs && tabs.getCards) ? tabs.getCards() : null;
+        if (!Array.isArray(cards)) return;
+        var groupSet = buildGroupIdSet(readGroupIdsFromTarget(targetOrIds, getRowGroupIdsFn));
+        var nextCls = isPaired ? 'highlight-purple' : 'highlight-orange';
+        for (var c = 0; c < cards.length; c++) {
+            syncCardWordsHighlightOnly(cards[c].words, groupSet, nextCls);
+        }
+    }
+
     function syncCardWordsEdit(words, groupSet, lemmaText, inflectedText, nextCls) {
         if (!Array.isArray(words)) return;
         for (var idx = 0; idx < words.length; idx++) {
@@ -540,7 +562,7 @@
         pruneStaleNotConnectedSelections(spanRecords);
         tr.classList.remove('highlight-purple', 'highlight-orange');
         tr.classList.add(isPaired ? 'highlight-purple' : 'highlight-orange');
-        syncActiveCardWordEdit(groupIds, lemmaText, inflectedText, isPaired, ctx.getRowGroupIds);
+        syncCardHighlightOnly(groupIds, isPaired, ctx.getRowGroupIds);
         ctx.updateRowStyles();
         ctx.updateBidirectionalHighlights();
     }

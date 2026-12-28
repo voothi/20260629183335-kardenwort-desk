@@ -4084,15 +4084,15 @@
 
         function readSessionStatus(session, options) {
             options = options || {};
-            if (statusRead && statusRead.session === session &&
+            if (!options.clientId && statusRead && statusRead.session === session &&
                     (!options.committed || statusRead.kind === 'committed')) return statusRead.promise;
             var pending = {session: session, kind: options.committed ? 'committed' : 'cached', promise: null};
-            statusRead = pending;
+            if (!options.clientId) statusRead = pending;
             pending.promise = fetchSessionStatus(session, options).then(function(response) {
-                assertCurrentStatusRead(pending);
+                if (!options.clientId) assertCurrentStatusRead(pending);
                 return response;
             }, function(error) {
-                assertCurrentStatusRead(pending);
+                if (!options.clientId) assertCurrentStatusRead(pending);
                 throw error;
             }).finally(function() {
                 if (statusRead === pending) statusRead = null;
@@ -4136,7 +4136,8 @@
                     reject(new Error('Session status request timed out'));
                 }, 4000);
                 fetch(resolveBackendUrl('/session/status?zid=' + encodeURIComponent(session) +
-                    (options.committed ? '&committed=1' : '')), options).then(function(response) {
+                    (options.committed ? '&committed=1' : '') +
+                    (options.clientId ? '&client_id=' + encodeURIComponent(options.clientId) : '')), options).then(function(response) {
                     return readJsonResponse(response, 'Session status failed');
                 }).then(resolve, reject);
             }).finally(function() {
@@ -8384,15 +8385,33 @@
 
         function readRowTargetLemma(tr) {
             if (!tr) return '';
+            var sh = requireSaveHistory();
             var lemCell = findSemanticCell(tr, 'col-lemma', getConfiguredLemmaColName(), ['WordSource', 'lemma']);
             if (!lemCell) return '';
             var orig = lemCell.getAttribute('data-orig-text');
-            if (orig !== null && String(orig).trim() !== '') return String(orig).trim();
+            if (orig !== null && sh.trimLemmaDisplay(String(orig)) !== '') return sh.trimLemmaDisplay(String(orig));
             var sc = lemCell.querySelector ? lemCell.querySelector('.scrollable-cell') : null;
             var raw = sc ? (sc.textContent || sc.innerText || '') : (lemCell.textContent || lemCell.innerText || '');
-            return String(raw).trim();
+            return sh.trimLemmaDisplay(String(raw));
         }
         window.readRowTargetLemma = readRowTargetLemma;
+
+        function readRowWordId(tr) {
+            if (!tr) return null;
+            var sh = requireSaveHistory();
+            var direct = sh.parsePositiveInt(tr.getAttribute('data-word-id'));
+            if (direct !== null) return direct;
+            if (tr.hasAttribute('data-occurrence-targets')) {
+                try {
+                    var target = getLookupEditTarget(tr);
+                    if (target) return sh.parsePositiveInt(target.word_id);
+                } catch (err) {
+                    return null;
+                }
+            }
+            return null;
+        }
+        window.readRowWordId = readRowWordId;
 
         /** @param {HTMLElement} cell */
         function makeEditable(cell) {
@@ -8404,14 +8423,17 @@
             var colName = cell.getAttribute('data-col');
             var trParent = cell.parentElement;
             if (!trParent || !colName) throw new Error('Editable cell requires a row and column');
+            var sh = requireSaveHistory();
             var lemColName = getConfiguredLemmaColName();
-            if ((colName === 'WordSource' || colName === lemColName || cell.classList.contains('col-lemma')) && !cell.hasAttribute('data-orig-text')) {
-                cell.setAttribute('data-orig-text', String(originalValue || '').trim());
+            var isLemmaCell = sh.isLemmaColumn(colName, lemColName) || cell.classList.contains('col-lemma');
+            if (isLemmaCell && !cell.hasAttribute('data-orig-text')) {
+                cell.setAttribute('data-orig-text', sh.trimLemmaDisplay(String(originalValue || '')));
             }
             var targetLemma = readRowTargetLemma(trParent);
             var rowId = trParent.getAttribute('data-row-id');
             var tokenOrder = trParent.getAttribute('data-token-order');
             var sentenceIdx = trParent.getAttribute('data-sentence-idx');
+            var wordId = readRowWordId(trParent);
             if (isLookupMode() || trParent.hasAttribute('data-occurrence-targets')) {
                 var editTarget = getLookupEditTarget(trParent);
                 if (!editTarget) {
@@ -8420,6 +8442,8 @@
                 }
                 tokenOrder = String(editTarget.token_order);
                 sentenceIdx = String(editTarget.sentence_idx);
+                var targetWid = sh.parsePositiveInt(editTarget.word_id);
+                if (targetWid !== null) wordId = targetWid;
             }
             if (isLookupMode() && (!/^[0-9]+$/.test(tokenOrder || '') || !/^[0-9]+$/.test(sentenceIdx || '') || Number(sentenceIdx) < 1)) {
                 window.showToast('Edit unavailable: missing or ambiguous occurrence identity', 'error');
@@ -8444,13 +8468,13 @@
             try {
                 input.select();
             } catch(e) {
-                // Non-fatal: input.select() can throw on hidden/detached inputs in legacy WebViews.
                 console.debug("[Edit] Input text selection skipped:", e);
             }
 
             window.cancelActiveEdit = function() {
                 window.cancelActiveEdit = null;
                 window.commitActiveEdit = null;
+                cell.removeAttribute('data-validation-error');
                 cell.innerHTML = '';
                 var div = document.createElement('div');
                 div.className = 'scrollable-cell';
@@ -8461,11 +8485,26 @@
                 if (window.forceRepaint) window.forceRepaint();
             };
 
+            var lastInvalidAt = 0;
             function commit() {
-                if (!window.cancelActiveEdit) return;
+                if (!window.cancelActiveEdit) return true;
+                var newValue = input.value;
+                if (isLemmaCell) {
+                    var check = sh.validateLemmaValue(newValue);
+                    if (!check.ok) {
+                        input.setAttribute('aria-invalid', 'true');
+                        cell.setAttribute('data-validation-error', check.message);
+                        var now = Date.now();
+                        if (now - lastInvalidAt > 250) {
+                            lastInvalidAt = now;
+                            window.showToast(String(colName) + ': ' + check.message, 'error');
+                        }
+                        return false;
+                    }
+                }
                 window.cancelActiveEdit = null;
                 window.commitActiveEdit = null;
-                var newValue = input.value;
+                cell.removeAttribute('data-validation-error');
                 cell.innerHTML = '';
                 var div = document.createElement('div');
                 div.className = 'scrollable-cell';
@@ -8485,6 +8524,7 @@
                         targetLemma: targetLemma,
                         cell: cell
                     };
+                    if (wordId !== null) action.wordId = wordId;
                     pushHistory(action);
                     rebuildDeltas();
                     touchedCells[rowId + '_' + colName] = true;
@@ -8494,6 +8534,7 @@
                     if (window.triggerAutoSaveOnEdit) window.triggerAutoSaveOnEdit();
                 }
                 if (window.forceRepaint) window.forceRepaint();
+                return true;
             }
             window.commitActiveEdit = commit;
 
@@ -8511,7 +8552,7 @@
                     if (window.cancelActiveEdit) window.cancelActiveEdit();
                 } else if (keyCode === 9) { // Tab
                     if (e.preventDefault) { e.preventDefault(); } else { e.returnValue = false; }
-                    commit();
+                    if (commit() === false) return;
 
                     var tds = document.getElementsByTagName('td');
                     var editables = [];
@@ -8584,25 +8625,32 @@
             return [scalarDeletionTarget(row)];
         }
         function collectDeletionTargets(selected) {
+            var sh = requireSaveHistory();
             var selectedIds = {}, seen = {}, targets = [];
             selected.forEach(function(id) { selectedIds[String(id)] = true; });
             tableRows.forEach(function(row) {
                 if (row.getAttribute('data-deleted') === 'true' || !getRowGroupIds(row).some(function(id) { return selectedIds[String(id)]; })) return;
                 var rowTargetLemma = readRowTargetLemma(row);
+                var rowWordId = readRowWordId(row);
                 deletionRowTargets(row).forEach(function(target) {
-                    var targetLemma = (target && target.target_lemma) ? String(target.target_lemma).trim() : rowTargetLemma;
-                    var key = target.sentence_idx + ':' + target.token_order + ':' + targetLemma.toLowerCase();
+                    var targetLemma = (target && target.target_lemma) ? sh.trimLemmaDisplay(String(target.target_lemma)) : rowTargetLemma;
+                    var targetWid = sh.parsePositiveInt(target && target.word_id);
+                    if (targetWid === null) targetWid = rowWordId;
+                    var key = target.sentence_idx + ':' + target.token_order + ':' + sh.normalizeLemma(targetLemma);
                     if (seen[key]) return;
                     seen[key] = true;
                     targets.push({row_id: Number(row.getAttribute('data-row-id')),
                         sentence_idx: Number(target.sentence_idx), token_order: Number(target.token_order),
-                        target_lemma: targetLemma});
+                        target_lemma: targetLemma, word_id: targetWid});
                 });
             });
             return targets;
         }
         window.deleteSelectedRows = function() {
             if (!workspaceCommandsReady()) return;
+            if (unresolvedOrdinarySave || unresolvedDeletionSave) {
+                throw new Error('Reconcile the unresolved Save before deleting.');
+            }
             var targets = collectDeletionTargets(getSelectedRowsArray());
             if (targets.length === 0) return;
             var rowIds = targets.map(function(target) { return target.row_id; });
@@ -8613,6 +8661,7 @@
                 tokenOrders: targets.map(function(target) { return target.token_order; }),
                 sentenceIndices: targets.map(function(target) { return target.sentence_idx; }),
                 targetLemmas: targets.map(function(target) { return target.target_lemma || ''; }),
+                wordIds: targets.map(function(target) { return target.word_id; }),
                 beforeSelection: captureDeletionSelectionState(rowIds)
             };
             pushHistory(action);
@@ -8637,10 +8686,11 @@
         function projectCellValue(target, value, confirmedLemma) {
             var cell = currentHistoryCell(target);
             if (!cell) return;
-            if (requireSaveHistory().isLemmaColumn(target.column, getConfiguredLemmaColName()) && !cell.hasAttribute('data-orig-text')) {
+            var sh = requireSaveHistory();
+            if (sh.isLemmaColumn(target.column, getConfiguredLemmaColName()) && !cell.hasAttribute('data-orig-text')) {
                 var origLem = confirmedLemma != null
-                    ? String(confirmedLemma).trim()
-                    : (target.target_lemma ? String(target.target_lemma).trim() : String(cell.textContent || '').trim());
+                    ? sh.trimLemmaDisplay(String(confirmedLemma))
+                    : (target.target_lemma ? sh.trimLemmaDisplay(String(target.target_lemma)) : sh.trimLemmaDisplay(String(cell.textContent || '')));
                 if (origLem) cell.setAttribute('data-orig-text', origLem);
             }
             cell.innerHTML = '';
@@ -8889,6 +8939,12 @@
         }
 
         function historyTargetMatches(row, target) {
+            var sh = requireSaveHistory();
+            var targetWid = sh.parsePositiveInt(target && target.word_id);
+            var rowWid = targetWid !== null ? readRowWordId(row) : null;
+            if (targetWid !== null && rowWid !== null) {
+                if (rowWid !== targetWid) return false;
+            }
             if (!(Number(target.sentence_idx) > 0) || target.token_order === '') {
                 return String(row.getAttribute('data-row-id')) === String(target.row_id);
             }
@@ -8896,7 +8952,6 @@
             if (row.hasAttribute('data-occurrence-targets')) identity = getLookupEditTarget(row);
             if (!identity || String(identity.sentence_idx) !== String(target.sentence_idx) ||
                 String(identity.token_order) !== String(target.token_order)) return false;
-            var sh = requireSaveHistory();
             var targetLem = sh.normalizeLemma(target.target_lemma);
             if (targetLem) {
                 var rowLem = sh.normalizeLemma(readRowTargetLemma(row));
@@ -8931,45 +8986,14 @@
             }
         }
         function resolveCommittedColumnMeta(colName) {
-            var low = String(colName || '').trim().toLowerCase();
-            if (!low || low === 'deskselected' || low === '_delete') return null;
-            var transCfg = String(getConfiguredTransColName() || 'WordDestination').trim().toLowerCase();
-            var lemCfg = String(getConfiguredLemmaColName() || 'WordSource').trim().toLowerCase();
-            var infCfg = String(getConfiguredInflectedColName() || 'WordSourceInflectedForm').trim().toLowerCase();
-            if (low === transCfg || low === 'worddestination' || low === 'word_translation') {
-                return { wordKey: 'translation', appKeys: ['trans', 'WordDestination', 'word_translation'], occKey: 'trans', colClass: 'col-translation', aliases: [getConfiguredTransColName(), 'WordDestination', 'word_translation'] };
-            }
-            if (low === lemCfg || low === 'wordsource' || low === 'lemma') {
-                return { wordKey: 'lemma', appKeys: ['lemma', 'WordSource'], occKey: null, colClass: 'col-lemma', aliases: [getConfiguredLemmaColName(), 'WordSource', 'lemma'] };
-            }
-            if (low === infCfg || low === 'wordsourceinflectedform' || low === 'inflected') {
-                return { wordKey: 'inflected', appKeys: ['inflected', 'WordSourceInflectedForm'], occKey: 'form', colClass: 'col-inflected', aliases: [getConfiguredInflectedColName(), 'WordSourceInflectedForm', 'inflected'] };
-            }
-            if (low === 'wordsourceipa' || low === 'wordsourceipaai' || low === 'ipa') {
-                return { wordKey: 'ipa', appKeys: ['ipa', 'WordSourceIPA'], occKey: null, colClass: 'col-ipa', aliases: ['WordSourceIPA', 'WordSourceIpaAI', 'WordSourceIpa', 'ipa'] };
-            }
-            if (low === 'wordsourcemorphologyai' || low === 'wordsourcemorphology' || low === 'morphology' || low === 'morph') {
-                return { wordKey: 'morphology', appKeys: ['morphology', 'morph', 'WordSourceMorphologyAI'], occKey: 'morph', colClass: 'col-morphology', aliases: ['WordSourceMorphologyAI', 'WordSourceMorphology', 'morphology'] };
-            }
-            if (low === 'wordsourcepos' || low === 'pos') {
-                return { wordKey: 'pos', appKeys: ['pos', 'WordSourcePOS'], occKey: 'pos', colClass: 'col-pos', aliases: ['WordSourcePOS', 'pos'] };
-            }
-            if (low === 'wordsourcegender' || low === 'gender') {
-                return { wordKey: 'gender', appKeys: ['gender', 'WordSourceGender'], occKey: null, colClass: 'col-gender', aliases: ['WordSourceGender', 'gender'] };
-            }
-            return null;
+            return requireSaveHistory().resolveCommittedColumnMeta(colName, {
+                trans: getConfiguredTransColName(),
+                lemma: getConfiguredLemmaColName(),
+                inflected: getConfiguredInflectedColName()
+            });
         }
-
         function clearWordPendingForField(word, wordKey) {
-            if (!word) return;
-            if (wordKey === 'translation') {
-                word.is_pending = false;
-                word.pending_provider = null;
-            } else if (wordKey === 'ipa') {
-                word.is_ipa_pending = false;
-            } else if (wordKey === 'morphology') {
-                word.is_morph_pending = false;
-            }
+            return requireSaveHistory().clearWordPendingForField(word, wordKey);
         }
 
         function findOccurrenceVisualKeysForDelta(occObj, delta) {
@@ -9018,134 +9042,22 @@
         }
 
         function computeMergedOverviewField(word, meta, cards) {
-            var vals = [];
-            if (word.occurrence_data && meta.occKey) {
-                var occKeys = Object.keys(word.occurrence_data).sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
-                for (var k = 0; k < occKeys.length; k++) {
-                    var ov = word.occurrence_data[occKeys[k]];
-                    var str = (ov && ov[meta.occKey] !== undefined && ov[meta.occKey] !== null) ? String(ov[meta.occKey]).trim() : '';
-                    if (str && vals.indexOf(str) === -1) vals.push(str);
-                }
-            }
-            if (vals.length === 0 && word.all_row_ids && word.all_row_ids.length > 0) {
-                for (var a = 0; a < word.all_row_ids.length; a++) {
-                    var subId = String(word.all_row_ids[a]);
-                    var subRow = (window.AppState && window.AppState.rows) ? window.AppState.rows[subId] : null;
-                    var subVal = '';
-                    if (subRow) {
-                        for (var ak = 0; ak < meta.appKeys.length; ak++) {
-                            if (subRow[meta.appKeys[ak]] !== undefined && String(subRow[meta.appKeys[ak]]).trim() !== '') {
-                                subVal = String(subRow[meta.appKeys[ak]]).trim();
-                                break;
-                            }
-                        }
-                    }
-                    if (!subVal && cards) {
-                        for (var c = 0; c < cards.length && !subVal; c++) {
-                            if (Number(cards[c].sentence_idx) === 0 || !cards[c].words) continue;
-                            for (var w = 0; w < cards[c].words.length; w++) {
-                                if (String(cards[c].words[w].row_id) === subId && cards[c].words[w][meta.wordKey]) {
-                                    subVal = String(cards[c].words[w][meta.wordKey]).trim();
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (subVal && vals.indexOf(subVal) === -1) vals.push(subVal);
-                }
-            }
-            if (vals.length === 0) return null;
-            return vals.join(meta.wordKey === 'morphology' ? '; ' : ', ');
+            return requireSaveHistory().computeMergedOverviewField(word, meta, cards, window.AppState && window.AppState.rows);
         }
-
-        function wordLemmaOrTargetMatches(word, delta, normTargetLem) {
-            if (!normTargetLem) return true;
-            var sh = requireSaveHistory();
-            if (!word.lemma || sh.normalizeLemma(word.lemma) === normTargetLem) return true;
-            return Array.isArray(word.occurrence_targets) && word.occurrence_targets.some(function(t) {
-                return t && t.target_lemma && sh.normalizeLemma(t.target_lemma) === normTargetLem &&
-                    String(t.sentence_idx) === String(delta.sentence_idx) && String(t.token_order) === String(delta.token_order);
-            });
-        }
-
         function wordMatchesDeltaSentence(word, delta, normTargetLem) {
-            var hasCoord = Number(delta.sentence_idx) > 0 && delta.token_order !== '' && delta.token_order !== undefined && delta.token_order !== null;
-            if (hasCoord && Number(word.sentence_idx) > 0) {
-                if (String(word.sentence_idx) !== String(delta.sentence_idx) || String(word.token_order) !== String(delta.token_order)) {
-                    return false;
-                }
-                if (!wordLemmaOrTargetMatches(word, delta, normTargetLem) && String(word.row_id) !== String(delta.row_id)) return false;
-                return true;
-            }
-            return String(word.row_id) === String(delta.row_id);
+            return requireSaveHistory().wordMatchesDeltaSentence(word, delta, normTargetLem);
         }
-
         function overviewWordMatchesDelta(word, matchedRowIds, delta, normTargetLem) {
-            if (String(word.row_id) === String(delta.row_id) && wordLemmaOrTargetMatches(word, delta, normTargetLem)) return true;
-            if (word.all_row_ids && matchedRowIds.length > 0) {
-                for (var i = 0; i < matchedRowIds.length; i++) {
-                    if (word.all_row_ids.map(String).indexOf(matchedRowIds[i]) !== -1 && wordLemmaOrTargetMatches(word, delta, normTargetLem)) return true;
-                }
-            }
-            if (word.occurrence_targets && Number(delta.sentence_idx) > 0 && delta.token_order !== '' && delta.token_order !== undefined && delta.token_order !== null) {
-                for (var t = 0; t < word.occurrence_targets.length; t++) {
-                    var tgt = word.occurrence_targets[t];
-                    if (tgt && String(tgt.sentence_idx) === String(delta.sentence_idx) && String(tgt.token_order) === String(delta.token_order) &&
-                        wordLemmaOrTargetMatches(word, delta, normTargetLem)) return true;
-                }
-            }
-            return false;
+            return requireSaveHistory().overviewWordMatchesDelta(word, matchedRowIds, delta, normTargetLem);
         }
-
         function syncOccurrenceTargetLemmaList(targets, delta, normTargetLem, newLemmaVal) {
-            if (!Array.isArray(targets) || !newLemmaVal) return false;
-            var sh = requireSaveHistory();
-            var changed = false;
-            for (var i = 0; i < targets.length; i++) {
-                var tgt = targets[i];
-                if (!tgt || String(tgt.sentence_idx) !== String(delta.sentence_idx) ||
-                    String(tgt.token_order) !== String(delta.token_order)) continue;
-                if (tgt.target_lemma) {
-                    if (normTargetLem && sh.normalizeLemma(tgt.target_lemma) !== normTargetLem) continue;
-                    tgt.target_lemma = newLemmaVal;
-                    changed = true;
-                }
-            }
-            return changed;
+            return requireSaveHistory().syncOccurrenceTargetLemmaList(targets, delta, normTargetLem, newLemmaVal);
         }
 
         function syncCommittedDeltaToAppRows(matchedSentenceRowIds, delta, meta, val, knownLemma) {
             if (!window.AppState) return;
             if (!window.AppState.rows) window.AppState.rows = {};
-            var idsToUpdate = matchedSentenceRowIds.slice();
-            var rIdStr = (delta.row_id !== undefined && delta.row_id !== null && String(delta.row_id) !== '') ? String(delta.row_id) : null;
-            if (idsToUpdate.length === 0 && rIdStr) {
-                idsToUpdate.push(rIdStr);
-            } else if (rIdStr && idsToUpdate.indexOf(rIdStr) === -1 && window.AppState.rows[rIdStr]) {
-                var existing = window.AppState.rows[rIdStr];
-                var sameCoord = !(Number(delta.sentence_idx) > 0) || !Number(existing.sentence_idx) ||
-                    (String(existing.sentence_idx) === String(delta.sentence_idx) && String(existing.token_order) === String(delta.token_order));
-                if (sameCoord) idsToUpdate.push(rIdStr);
-            }
-            var seedLem = (knownLemma !== undefined && knownLemma !== null && String(knownLemma).trim() !== '')
-                ? String(knownLemma).trim()
-                : (delta.target_lemma ? String(delta.target_lemma).trim() : '');
-            for (var i = 0; i < idsToUpdate.length; i++) {
-                var id = idsToUpdate[i];
-                if (!window.AppState.rows[id]) {
-                    window.AppState.rows[id] = {
-                        row_id: id,
-                        sentence_idx: delta.sentence_idx,
-                        token_order: delta.token_order
-                    };
-                }
-                if (seedLem && !window.AppState.rows[id].lemma) {
-                    window.AppState.rows[id].lemma = seedLem;
-                }
-                for (var k = 0; k < meta.appKeys.length; k++) {
-                    window.AppState.rows[id][meta.appKeys[k]] = val;
-                }
-            }
+            requireSaveHistory().syncCommittedDeltaToAppRows(window.AppState.rows, matchedSentenceRowIds, delta, meta, val, knownLemma);
         }
 
         function trHasOccurrenceTarget(tr, sentenceIdx, tokenOrder) {
@@ -9191,16 +9103,7 @@
         }
 
         function computeMergedValueFromOccObj(occObj, meta) {
-            if (!occObj || !meta || !meta.occKey) return null;
-            var keys = Object.keys(occObj).sort(function(a, b) { return parseInt(a, 10) - parseInt(b, 10); });
-            var vals = [];
-            for (var i = 0; i < keys.length; i++) {
-                var ov = occObj[keys[i]];
-                var s = (ov && ov[meta.occKey] !== undefined && ov[meta.occKey] !== null) ? String(ov[meta.occKey]).trim() : '';
-                if (s && vals.indexOf(s) === -1) vals.push(s);
-            }
-            if (vals.length === 0) return null;
-            return vals.join(meta.wordKey === 'morphology' ? '; ' : ', ');
+            return requireSaveHistory().computeMergedValueFromOccObj(occObj, meta);
         }
 
         function syncCommittedDeltaToLiveDom(delta, meta, val, overviewMergedVal, keepVisibleInput) {
@@ -9246,7 +9149,7 @@
                     origDisplayVal = overviewMergedVal;
                 }
                 td.setAttribute('data-orig-html', escapeHtml(origDisplayVal));
-                if (!td.classList.contains('editing') && !td.classList.contains('dirty') && !keepVisibleInput) {
+                if (!td.classList.contains('editing') && !keepVisibleInput) {
                     cellDiv.textContent = origDisplayVal;
                 }
                 if (meta.colClass === 'col-lemma' && origDisplayVal) {
@@ -9299,7 +9202,8 @@
             var meta = resolveCommittedColumnMeta(delta.column);
             if (!meta) return false;
             var sh = requireSaveHistory();
-            var val = (delta.value !== undefined && delta.value !== null) ? String(delta.value) : '';
+            var rawVal = (delta.value !== undefined && delta.value !== null) ? String(delta.value) : '';
+            var val = meta.wordKey === 'lemma' ? sh.trimLemmaDisplay(rawVal) : rawVal;
             var normTargetLem = sh.normalizeLemma(delta.target_lemma);
             var cards = getCardModels() || [];
             var matchedSentenceRowIds = [];
@@ -9398,7 +9302,7 @@
 
         function notifyDirtyState() {
             if (window.ahkCall) {
-                try { window.ahkCall('dirty', (unresolvedDeletionSave || deltas.length > 0) ? 'true' : 'false'); }
+                try { window.ahkCall('dirty', (unresolvedDeletionSave || unresolvedOrdinarySave || deltas.length > 0) ? 'true' : 'false'); }
                 catch (err) { console.error('[Save] Native dirty-state notification failed', err); }
             }
             updateToolbarState();
@@ -9461,6 +9365,9 @@
                                             value: isCur ? '1' : ''
                                         };
                                         if (targetLemma) deltaObj.target_lemma = targetLemma;
+                                        var selWid = requireSaveHistory().parsePositiveInt(target && target.word_id);
+                                        if (selWid === null) selWid = requireSaveHistory().parsePositiveInt(cw && cw.word_id);
+                                        if (selWid !== null) deltaObj.word_id = selWid;
                                         if (isOvCard) {
                                             deltaObj.overview = true;
                                             deltaObj.target_sentence_idx = Number(target.sentence_idx);
@@ -9518,6 +9425,9 @@
                                 value: currentlySelected ? '1' : ''
                             };
                             if (targetLemma) rowDelta.target_lemma = targetLemma;
+                            var rWid = requireSaveHistory().parsePositiveInt(target && target.word_id);
+                            if (rWid === null) rWid = readRowWordId(row);
+                            if (rWid !== null) rowDelta.word_id = rWid;
                             mergedDeltas.push(rowDelta);
                         });
                     }
@@ -9581,7 +9491,7 @@
         };
 
         window.isDirty = function() {
-            if (nativeSaveSnapshot || unresolvedDeletionSave) return true;
+            if (nativeSaveSnapshot || unresolvedDeletionSave || unresolvedOrdinarySave) return true;
             if (saveState && (saveState.phase === 'reconciling' || saveState.phase === 'reconcile_failed')) return true;
             return JSON.parse(window.getDeltas()).length > 0;
         };
@@ -10215,6 +10125,10 @@
 
         var saveState = {phase: 'idle', promise: null};
         var unresolvedDeletionSave = null;
+        var unresolvedOrdinarySave = null;
+        var saveClientId = 'kw-view-' + Date.now() + '-' + Math.random().toString(36).slice(2, 10);
+        var saveClientSeq = 0;
+        function nextClientSaveSeq() { saveClientSeq += 1; return saveClientSeq; }
         var streamRecovery = null;
          var selectionSaveTimer = null;
          var nativeSaveSnapshot = null;
@@ -10222,8 +10136,13 @@
         window.captureSaveSnapshot = function() {
             if (saveState.promise) throw new Error('A save is already pending');
             if (nativeSaveSnapshot) throw new Error('A native save is already pending');
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) {
+                throw new Error('Active cell edit is invalid; fix or press Escape before saving.');
+            }
             statusRead = null;
-            var batchPlan = requireSaveHistory().planSaveBatch(JSON.parse(window.getDeltas()));
+            var sh = requireSaveHistory();
+            var batchPlan = sh.planSaveBatch(JSON.parse(window.getDeltas()));
+            sh.validateOutgoingBatch(batchPlan.batch, getConfiguredLemmaColName());
             nativeSaveSnapshot = {deltas: batchPlan.batch, revision: membershipRevision, session: getSessionZid()};
             return JSON.stringify(nativeSaveSnapshot.deltas);
         };
@@ -10553,55 +10472,60 @@
             });
         }
 
-        function rollbackRejectedEditDeltas(snapshot) {
-            var reverted = false;
-            for (var i = 0; i < snapshot.length; i++) {
-                var d = snapshot[i];
-                if (!d || d.column === 'DeskSelected' || d.column === '_delete') continue;
-                var key = deltaIdentity(d);
-                var baseline = acknowledgedValues[key];
-                if (!baseline) continue;
-                var restoreVal = baseline.value != null ? String(baseline.value) : '';
-                projectCellValue(d, restoreVal);
-                var cell = currentHistoryCell(d);
-                if (cell) cell.classList.remove('dirty');
-                baseline.current = restoreVal;
-                delete acknowledgedValues[key];
-                reverted = true;
-            }
-            if (reverted) {
-                var shRollback = requireSaveHistory();
-                for (var h = historyStack.length - 1; h >= 0; h--) {
-                    var act = historyStack[h];
-                    if (act && act.type === 'edit') {
-                        var match = snapshot.some(function(sd) {
-                            if (!sd || sd.column !== act.column || Number(sd.row_id) !== Number(act.rowId)) return false;
-                            if (sd.sentence_idx != null && act.sentenceIdx != null && Number(sd.sentence_idx) !== Number(act.sentenceIdx)) return false;
-                            if (sd.token_order != null && act.tokenOrder != null && Number(sd.token_order) !== Number(act.tokenOrder)) return false;
-                            if (sd.target_lemma && act.targetLemma && shRollback.normalizeLemma(sd.target_lemma) !== shRollback.normalizeLemma(act.targetLemma)) return false;
-                            return true;
-                        });
-                        if (match) {
-                            historyStack.splice(h, 1);
-                            if (historyIndex >= h) historyIndex--;
-                        }
-                    }
-                }
-                rebuildDeltas();
-                updateToolbarState();
-            }
+        function applySelectiveSaveRejection(snapshot, context, data) {
+            var sh = requireSaveHistory();
+            var lemCol = getConfiguredLemmaColName();
+            var rejected = sh.identifyRejectedDeltas(snapshot, data, lemCol);
+            var opts = { lemmaColName: lemCol, submittedHistoryIndex: context.submittedHistoryIndex };
+            if (rejected !== null) opts.rejectedDeltas = rejected;
+            var plan = sh.applySaveRejection(
+                { acknowledgedValues: acknowledgedValues, historyStack: historyStack, historyIndex: historyIndex },
+                snapshot,
+                opts
+            );
+            acknowledgedValues = plan.acknowledgedValues;
+            historyStack = plan.historyStack;
+            historyIndex = plan.historyIndex;
+            plan.revertedDeltas.forEach(function(d) {
+                var b = acknowledgedValues[deltaIdentity(d)];
+                projectCellValue(d, b && b.value != null ? String(b.value) : '');
+            });
+            rebuildDeltas();
+            updateToolbarState();
+        }
+
+        function markOrdinarySaveUnresolved(context, seq, wireDeltas) {
+            unresolvedOrdinarySave = {
+                session: context.session,
+                mount: myDeskInstanceId,
+                clientId: saveClientId,
+                clientSaveSeq: seq,
+                snapshot: wireDeltas,
+                revision: context.revision,
+                lemmaColName: getConfiguredLemmaColName()
+            };
+            notifyDirtyState();
         }
 
         /** @param {Delta[]} snapshot */
         function saveSnapshot(snapshot, context) {
             assertCurrentSave(context);
+            var sh = requireSaveHistory();
+            sh.validateOutgoingBatch(snapshot, getConfiguredLemmaColName());
             var token = getApiToken();
             var headers = {'Content-Type': 'application/json'};
             if (token) headers['X-API-Token'] = token;
-            var bodyObj = {session_zid: context.session, language: getSessionLang(), deltas: snapshot};
+            var wireDeltas = sh.enrichWireDeltas(snapshot, acknowledgedValues, getConfiguredLemmaColName());
+            var bodyObj = {session_zid: context.session, language: getSessionLang(), deltas: wireDeltas};
             var isNativeBridge = Boolean(window.ahkCall && (document.documentMode || typeof fetch === 'undefined'));
-            var hasDelete = snapshot.some(function(delta) { return delta && delta.column === '_delete'; });
+            var hasDelete = wireDeltas.some(function(delta) { return delta && delta.column === '_delete'; });
             var identified = (window.__CONFIG__ || {}).client_view_enabled && !isNativeBridge && hasDelete;
+            var seq = null;
+            if (!isNativeBridge) {
+                seq = nextClientSaveSeq();
+                bodyObj.client_id = saveClientId;
+                bodyObj.client_save_seq = seq;
+            }
             if (identified) {
                 var bytes = window.crypto.getRandomValues(new Uint8Array(16));
                 bodyObj.save_request_id = Math.floor(Date.now() / 1000) + '-' +
@@ -10631,22 +10555,31 @@
                     var outcome = data.data || data;
                     if (identified && parsed.ok && outcome.status === 'uncommitted') {
                         unresolvedDeletionSave = null;
-                        throw new Error('Delete Save was fenced. Review the pending changes and Save again.');
+                        throw Object.assign(new Error('Delete Save was fenced. Review the pending changes and Save again.'), {definiteRefusal: true});
                     }
                     var saveOk = successfulSaveResponse(parsed, data);
                     var ownerOk = Boolean(outcome && outcome.session_zid === context.session);
                     var deleteOk = !identified || Array.isArray(outcome && outcome.deleted_rows);
                     if (!saveOk || !ownerOk || !deleteOk) {
-                        if (parsed.status === 400 || parsed.status === 404 || parsed.status === 422) {
+                        var definiteRefusal = !parsed.nonJson && (parsed.status === 400 || parsed.status === 403 || parsed.status === 404 || parsed.status === 409 || parsed.status === 422);
+                        if (definiteRefusal) {
                             if (identified && data.status === 'error' && data.error_code) unresolvedDeletionSave = null;
-                            if (!isNativeBridge && !hasDelete && parsed.status !== 404 && !context.retainRejectedEdits) {
-                                rollbackRejectedEditDeltas(snapshot);
+                            if (!isNativeBridge && !hasDelete && !sh.isStaleOrConflictRejection(parsed.status, data) && !context.retainRejectedEdits) {
+                                applySelectiveSaveRejection(snapshot, context, data);
                             }
+                            var conflictMsg = parsed.status === 409 ? sh.formatConflictFeedback(data) : '';
+                            var refErr = new Error(conflictMsg || formatErrorWithTrace(data, (isNativeBridge || hasDelete) ? 'Save failed; changes retained' : 'Save failed'));
+                            refErr.definiteRefusal = true;
+                            refErr.conflictFeedback = Boolean(conflictMsg);
+                            throw refErr;
                         }
-                        var fallbackMsg = (saveOk && !ownerOk)
-                            ? 'Save confirmation mismatch; changes retained'
-                            : ((isNativeBridge || hasDelete) ? 'Save failed; changes retained' : 'Save failed');
-                        throw new Error(formatErrorWithTrace(data, fallbackMsg));
+                        if (!isNativeBridge && !hasDelete && seq !== null) {
+                            markOrdinarySaveUnresolved(context, seq, wireDeltas);
+                        }
+                        var uncMsg = (saveOk && !ownerOk)
+                            ? 'Save confirmation mismatch; use Save to reconcile'
+                            : 'Save outcome uncertain; use Save to reconcile';
+                        throw Object.assign(new Error(uncMsg), {definiteRefusal: true});
                     }
                     acknowledgeValues(snapshot, outcome);
                     if (identified) unresolvedDeletionSave = null;
@@ -10656,6 +10589,36 @@
                         return reconcileSelections(context);
                     }
                 });
+            }, function(netErr) {
+                if (!isNativeBridge && !hasDelete && seq !== null && isCurrentSaveSession(context)) {
+                    markOrdinarySaveUnresolved(context, seq, wireDeltas);
+                }
+                throw netErr;
+            });
+        }
+
+        function reconcileOrdinarySave(context) {
+            var pending = unresolvedOrdinarySave;
+            assertCurrentSave({session: pending.session});
+            return readSessionStatus(pending.session, {method: 'GET', committed: true, clientId: pending.clientId}).then(function(response) {
+                assertCurrentSave(context);
+                var verdict = requireSaveHistory().classifyOrdinaryRecovery(pending, response);
+                if (verdict.outcome === 'committed') {
+                    acknowledgeValues(pending.snapshot, {session_zid: pending.session, fingerprint: verdict.fingerprint});
+                    unresolvedOrdinarySave = null;
+                    notifyDirtyState();
+                    if (membershipRevision !== pending.revision && pending.snapshot.some(function(d) { return d.column === 'DeskSelected'; })) {
+                        return reconcileSelections(context);
+                    }
+                    return;
+                }
+                if (verdict.outcome === 'uncommitted') {
+                    acknowledgeFingerprint({fingerprint: verdict.fingerprint});
+                    unresolvedOrdinarySave = null;
+                    notifyDirtyState();
+                    return;
+                }
+                throw new Error(verdict.reason || 'Save outcome remains unresolved; review or retry check.');
             });
         }
 
@@ -10702,22 +10665,26 @@
                 return streamRecovery.promise.then(function() { return persistPending(selectionOnly, explicitRecovery, retainRejectedEdits, followUpOccs); });
             }
             var recoverDeletion = !!unresolvedDeletionSave;
-            if (recoverDeletion && !explicitRecovery) {
-                return Promise.reject(new Error('Delete Save outcome is unresolved. Use Save to recover it.'));
+            var recoverOrdinary = !recoverDeletion && !!unresolvedOrdinarySave;
+            if ((recoverDeletion || recoverOrdinary) && !explicitRecovery) {
+                return Promise.reject(new Error(recoverDeletion
+                    ? 'Delete Save outcome is unresolved. Use Save to recover it.'
+                    : 'Save outcome is unresolved. Use Save to reconcile it.'));
             }
             var batchPlan = requireSaveHistory().planSaveBatch(JSON.parse(window.getDeltas()), followUpOccs || null);
             var snapshot = selectionOnly ? batchPlan.batch.filter(function(d) { return d.column === 'DeskSelected'; }) : batchPlan.batch;
             var retryRead = saveState.phase === 'reconcile_failed';
-            if (!snapshot.length && !retryRead && !recoverDeletion) return Promise.resolve();
+            if (!snapshot.length && !retryRead && !recoverDeletion && !recoverOrdinary) return Promise.resolve();
             if (!getSessionZid()) return Promise.reject(new Error('Session ZID missing'));
             if (!getSessionLang()) return Promise.reject(new Error('Session language missing'));
             // A command after this save needs a status read started after the write.
             statusRead = null;
             var button = (document.getElementById('kw-btn-save'));
             setButtonLoading(button, true, 'Saving...', 'Save (Ctrl+S)');
-            var context = {session: getSessionZid(), revision: membershipRevision, retainRejectedEdits: retainRejectedEdits};
+            var context = {session: getSessionZid(), revision: membershipRevision, retainRejectedEdits: retainRejectedEdits, submittedHistoryIndex: historyIndex};
             saveState = {phase: 'saving', snapshot: snapshot, promise: Promise.resolve().then(function() {
                 if (recoverDeletion) return resolveDeletionSave(context);
+                if (recoverOrdinary) return reconcileOrdinarySave(context);
                 return retryRead ? reconcileSelections(context) : saveSnapshot(snapshot, context);
             }).finally(function() {
                 saveState = {phase: saveState.phase === 'reconcile_failed' ? 'reconcile_failed' : 'idle', promise: null};
@@ -10726,24 +10693,30 @@
                 updateToolbarState();
             })};
             return saveState.promise.then(function() {
+                if (recoverOrdinary) return;
                 // Acknowledgment may expose a newer reversal or bounded post-restore follow-up.
                 if (selectionOnly || retryRead || recoverDeletion) return persistPending(selectionOnly, explicitRecovery, retainRejectedEdits);
                 if (!followUpOccs && batchPlan.hasDeferred && isCurrentSaveSession(context)) {
                     var nextPlan = requireSaveHistory().planSaveBatch(JSON.parse(window.getDeltas()), batchPlan.deferredOccs);
                     if (nextPlan.batch.length > 0) return persistPending(false, explicitRecovery, true, batchPlan.deferredOccs);
                 }
-                if (deltas.length > 0 && !unresolvedDeletionSave && window.triggerAutoSaveOnEdit) {
+                if (deltas.length > 0 && !unresolvedDeletionSave && !unresolvedOrdinarySave && window.triggerAutoSaveOnEdit) {
                     window.triggerAutoSaveOnEdit();
                 }
             });
         }
 
+        function hasIdleUnresolvedDeletion() {
+            return Boolean(unresolvedDeletionSave && (!saveState || !saveState.promise));
+        }
+
         function scheduleSelectionSave() {
             var hasNative = !!(window.ahkCall && (document.documentMode || typeof fetch === 'undefined'));
-            if (isServerDisabled() && !hasNative) return;
+            if ((isServerDisabled() && !hasNative) || hasIdleUnresolvedDeletion() || unresolvedOrdinarySave) return;
             if (selectionSaveTimer) clearTimeout(selectionSaveTimer);
             selectionSaveTimer = setTimeout(function() {
                 selectionSaveTimer = null;
+                if (hasIdleUnresolvedDeletion() || unresolvedOrdinarySave) return;
                 persistPending(true).catch(function(err) {
                     window.showToast('Selection save failed: ' + formatErrorWithTrace(err, 'Network error'), 'error');
                 });
@@ -10756,7 +10729,12 @@
                 return Promise.resolve();
             }
             if (!getSessionLang()) return Promise.reject(new Error('Session language missing'));
-            if (window.commitActiveEdit) window.commitActiveEdit();
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) {
+                return Promise.reject(new Error('Active cell edit is invalid; fix or press Escape before continuing.'));
+            }
+            if (unresolvedOrdinarySave) {
+                return Promise.reject(new Error('Save outcome is unresolved. Use Save to reconcile before continuing.'));
+            }
             if (settleActiveTokenDrag(true)) {
                 updateRowStyles();
                 updateBidirectionalHighlights();
@@ -10789,20 +10767,26 @@
                 window.showToast('Action unavailable: server interaction is disabled', 'warning');
                 return Promise.resolve(false);
             }
-            if (window.commitActiveEdit) window.commitActiveEdit();
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) return Promise.resolve(false);
             if (settleActiveTokenDrag(true)) {
                 updateRowStyles();
                 updateBidirectionalHighlights();
             }
             var origin = {session: getSessionZid()};
             var recoveringDeletion = !!unresolvedDeletionSave;
+            var recoveringOrdinary = !recoveringDeletion && !!unresolvedOrdinarySave;
             return flushSavePhases(origin, recoveringDeletion, !quiet).then(function() {
                 if (!isCurrentSaveSession(origin)) return false;
-                if (!quiet && !unresolvedDeletionSave && !window.isDirty()) window.showToast('Edits saved successfully', 'success');
+                if (!quiet && recoveringOrdinary && window.isDirty()) {
+                    window.showToast('Reconciled previous Save. Review pending changes and click Save again.', 'info');
+                } else if (!quiet && !unresolvedDeletionSave && !unresolvedOrdinarySave && !window.isDirty()) {
+                    window.showToast('Edits saved successfully', 'success');
+                }
                 return true;
             }).catch(function(err) {
-                if (isCurrentSaveSession(origin) || (!recoveringDeletion && !unresolvedDeletionSave)) {
-                    window.showToast('Save failed: ' + formatErrorWithTrace(err, 'Network error'), 'error');
+                if (isCurrentSaveSession(origin) || (!recoveringDeletion && !unresolvedDeletionSave && !unresolvedOrdinarySave)) {
+                    var toastMs = (err && err.conflictFeedback) ? 10000 : undefined;
+                    window.showToast('Save failed: ' + formatErrorWithTrace(err, 'Network error'), 'error', toastMs);
                 }
                 return false;
             });
@@ -10811,12 +10795,12 @@
          var autoSaveDebounceTimer = null;
         window.triggerAutoSaveOnEdit = function() {
             var uiCfg = window.__CONFIG__ || {};
-            if (!uiCfg.auto_save_on_edit) return;
+            if (!uiCfg.auto_save_on_edit || unresolvedDeletionSave || unresolvedOrdinarySave) return;
             if (autoSaveDebounceTimer) {
                 clearTimeout(autoSaveDebounceTimer);
             }
             autoSaveDebounceTimer = setTimeout(function() {
-                if (window.isDirty && window.isDirty() && typeof window.onSaveClick === 'function') {
+                if (!unresolvedDeletionSave && !unresolvedOrdinarySave && window.isDirty && window.isDirty() && typeof window.onSaveClick === 'function') {
                     window.onSaveClick(true);
                 }
             }, 300);
@@ -10824,22 +10808,24 @@
 
         var closeSaveAttempted = false;
         function performSilentAutoSaveOnClose() {
-            if (closeSaveAttempted || unresolvedDeletionSave) return;
+            if (closeSaveAttempted || unresolvedDeletionSave || unresolvedOrdinarySave) return;
             if (isServerDisabled()) return;
             var uiCfg = window.__CONFIG__ || {};
             if (!uiCfg.auto_save_on_close) return;
             if (typeof window.commitActiveEdit === 'function') {
-                try { window.commitActiveEdit(); } catch(e) { console.error('[AutoSave] commitActiveEdit failed:', e); }
+                try { if (window.commitActiveEdit() === false) return; } catch(e) { console.error('[AutoSave] commitActiveEdit failed:', e); return; }
             }
             if (!window.isDirty || !window.isDirty()) return;
             if (typeof fetch === 'undefined') return;
             var sZid = (typeof getSessionZid === 'function') ? getSessionZid() : null;
             if (!sZid) return;
+            var sh = requireSaveHistory();
             var deltasJson = [];
             try {
-                deltasJson = requireSaveHistory().planSaveBatch(JSON.parse(window.getDeltas())).batch;
+                deltasJson = sh.planSaveBatch(JSON.parse(window.getDeltas())).batch;
+                sh.validateOutgoingBatch(deltasJson, getConfiguredLemmaColName());
             } catch(e) {
-                console.error('[AutoSave] Failed to parse deltas JSON:', e);
+                console.error('[AutoSave] Skipped invalid close save batch:', e);
                 return;
             }
             if (!deltasJson || deltasJson.length === 0) return;
@@ -10849,8 +10835,10 @@
             if (tok) headers['X-API-Token'] = tok;
             var bodyPayload = {
                 session_zid: sZid,
-                deltas: deltasJson,
-                language: (typeof getSessionLang === 'function') ? getSessionLang() : ''
+                deltas: sh.enrichWireDeltas(deltasJson, acknowledgedValues, getConfiguredLemmaColName()),
+                language: (typeof getSessionLang === 'function') ? getSessionLang() : '',
+                client_id: saveClientId,
+                client_save_seq: nextClientSaveSeq()
             };
             var bodyStr = JSON.stringify(bodyPayload);
             closeSaveAttempted = true;
@@ -10861,7 +10849,6 @@
                     headers: headers,
                     body: bodyStr,
                     keepalive: true
-                // Non-fatal: keepalive fetch routinely aborts during page unload/tab close.
                 }).catch(function(err) { console.debug('[AutoSave] Keepalive save request rejected on close:', err); });
             } catch(e) {
                 if (navigator && navigator.sendBeacon) {
@@ -10870,7 +10857,6 @@
                         var blob = new Blob([JSON.stringify(beaconPayload)], { type: 'application/json' });
                         navigator.sendBeacon(resolveBackendUrl('/session/save'), blob);
                     } catch(e2) {
-                        // Non-fatal: sendBeacon fallback may be blocked or unavailable during page teardown.
                         console.debug("[AutoSave] sendBeacon fallback unavailable on close:", e2);
                     }
                 }
@@ -10879,7 +10865,10 @@
 
         if (typeof window !== 'undefined' && window.addEventListener) {
             window.addEventListener('pagehide', performSilentAutoSaveOnClose);
-            window.addEventListener('visibilitychange', function() {
+            window.addEventListener('pageshow', function() { closeSaveAttempted = false; });
+        }
+        if (typeof document !== 'undefined' && document.addEventListener) {
+            document.addEventListener('visibilitychange', function() {
                 if (document.visibilityState === 'hidden') performSilentAutoSaveOnClose();
                 else closeSaveAttempted = false;
             });
@@ -11531,6 +11520,11 @@
 
         window.onDeleteClick = function() {
             if (!workspaceCommandsReady()) return;
+            if (window.commitActiveEdit && window.commitActiveEdit() === false) return;
+            if (unresolvedOrdinarySave || unresolvedDeletionSave) {
+                window.showToast('Delete unavailable: reconcile the unresolved Save first.', 'warning');
+                return;
+            }
             var rows = getSelectedRowsArray();
             if (!rows.length) {
                 window.showToast("Please select rows to delete.", "warning");
