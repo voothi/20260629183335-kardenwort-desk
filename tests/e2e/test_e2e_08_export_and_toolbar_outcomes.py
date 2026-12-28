@@ -2702,3 +2702,312 @@ def test_e2e_08_step723_phase8a_code1_proof_failure_and_companion_partial_ui(
             assert "not started" in art_txt.lower(), (idx_case, art_txt)
         finally:
             e2e_page.unroute("**/api/v1/export", route_art_pf)
+
+
+def _f18_read_all_tsv_rows(favorites_dir) -> list[tuple[str, str]]:
+    import csv
+
+    rows: list[tuple[str, str]] = []
+    for path in sorted(favorites_dir.rglob("*.tsv")):
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            for item in csv.DictReader(stream, delimiter="\t"):
+                rows.append((item.get("WordSource", ""), item.get("WordDestination", "")))
+    return rows
+
+
+def _f18_snapshot_favorites(favorites_dir) -> dict[str, bytes]:
+    return {str(p.relative_to(favorites_dir)): p.read_bytes() for p in sorted(favorites_dir.rglob("*.tsv"))}
+
+
+def _f18_rename_beim_pair(page, edit_cell_fn) -> None:
+    for idx, new_lemma in ((0, "neben"), (1, "bei")):
+        edit_cell_fn(page, "kw-cell-lemma", new_lemma, row_index=idx)
+        assert page.evaluate("window.onSaveClick(false)") is True
+
+
+def test_save_admission_f18_ui_name_reuse_first_export_and_resend_rejected(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F18 UI RED: Stale first Export and 1/2-window Resend after name reuse reject before selection/TSV/importer."""
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import _edit_cell_and_enter, _sorted_words
+
+    # Case 1: Two-window stale first export after bei -> neben, der -> bei
+    zid1 = "20261228151301"
+    _seed_beim_session_for_f9(e2e_world, zid1)
+    e2e_world.open_desk(e2e_page, zid1, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+
+    fav_before_1 = _f18_snapshot_favorites(e2e_world.favorites_dir)
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid1, wait_sse=True)
+        _f18_rename_beim_pair(page_b, _edit_cell_and_enter)
+        sel_before_1 = [(w["id"], w["lemma"], w["selected"]) for w in _sorted_words(e2e_world, zid1)]
+        assert sel_before_1[:2] == [(sel_before_1[0][0], "neben", 1), (sel_before_1[1][0], "bei", 0)]
+
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url) as reply1:
+            e2e_page.get_by_test_id("kw-btn-export").click()
+        assert reply1.value.status in (400, 409), (reply1.value.status, reply1.value.text())
+        assert [(w["id"], w["lemma"], w["selected"]) for w in _sorted_words(e2e_world, zid1)] == sel_before_1
+        assert _f18_snapshot_favorites(e2e_world.favorites_dir) == fav_before_1
+        assert not any(dst == "art" for _, dst in _f18_read_all_tsv_rows(e2e_world.favorites_dir))
+    finally:
+        page_b.close()
+
+    # Case 2: Single-window explicit Resend after 502 + name reuse
+    zid2 = "20261228151302"
+    _seed_beim_session_for_f9(e2e_world, zid2)
+    e2e_world.open_desk(e2e_page, zid2, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+
+    def _fail_502(route) -> None:
+        route.fulfill(status=502, content_type="text/plain", body="gateway error")
+
+    e2e_page.route("**/session/export", _fail_502)
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        resend_btn = e2e_page.get_by_test_id("kw-export-resend")
+        expect(resend_btn).to_be_visible()
+    finally:
+        e2e_page.unroute("**/session/export", _fail_502)
+
+    _f18_rename_beim_pair(e2e_page, _edit_cell_and_enter)
+    sel_before_2 = [(w["id"], w["lemma"], w["selected"]) for w in _sorted_words(e2e_world, zid2)]
+    fav_before_2 = _f18_snapshot_favorites(e2e_world.favorites_dir)
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url) as reply2:
+        e2e_page.get_by_test_id("kw-export-resend").click()
+    assert reply2.value.status in (400, 409), (reply2.value.status, reply2.value.text())
+    assert [(w["id"], w["lemma"], w["selected"]) for w in _sorted_words(e2e_world, zid2)] == sel_before_2
+    assert _f18_snapshot_favorites(e2e_world.favorites_dir) == fav_before_2
+
+    # Case 3: Two-window explicit Resend after 502 + name reuse in Window B
+    zid3 = "20261228151303"
+    _seed_beim_session_for_f9(e2e_world, zid3)
+    e2e_world.open_desk(e2e_page, zid3, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+
+    e2e_page.route("**/session/export", _fail_502)
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        expect(e2e_page.get_by_test_id("kw-export-resend")).to_be_visible()
+    finally:
+        e2e_page.unroute("**/session/export", _fail_502)
+
+    page_c = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_c, zid3, wait_sse=True)
+        _f18_rename_beim_pair(page_c, _edit_cell_and_enter)
+        sel_before_3 = [(w["id"], w["lemma"], w["selected"]) for w in _sorted_words(e2e_world, zid3)]
+        fav_before_3 = _f18_snapshot_favorites(e2e_world.favorites_dir)
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url) as reply3:
+            e2e_page.get_by_test_id("kw-export-resend").click()
+        assert reply3.value.status in (400, 409), (reply3.value.status, reply3.value.text())
+        assert [(w["id"], w["lemma"], w["selected"]) for w in _sorted_words(e2e_world, zid3)] == sel_before_3
+        assert _f18_snapshot_favorites(e2e_world.favorites_dir) == fav_before_3
+    finally:
+        page_c.close()
+
+
+def test_save_admission_f18_ui_presave_selection_drift_stops_and_preserves_choices(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F18 UI RED: Replacing or adding selection while Export waits for Save stops export and retains newer choices."""
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import (
+        _edit_cell_and_enter,
+        _sorted_words,
+        _wait_for_held_route,
+        _wait_save_idle,
+    )
+
+    # Case 1 (export_wait): Replace bei with der while Export waits for preflight Save reply
+    zid1 = "20261228151304"
+    _seed_beim_session_for_f9(e2e_world, zid1)
+    e2e_world.open_desk(e2e_page, zid1, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    tr1 = e2e_page.get_by_test_id("kw-lemma-row")
+    tr1.nth(0).click()
+    e2e_world.flush_pending_saves(e2e_page)
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "edited-pri", row_index=0)
+
+    held1: list = []
+    export_reqs_1: list[dict] = []
+
+    def _hold_first_1(route) -> None:
+        if not held1:
+            held1.append(route)
+        else:
+            route.continue_()
+
+    e2e_page.route("**/session/save", _hold_first_1)
+    e2e_page.on(
+        "request",
+        lambda req: export_reqs_1.append(req.post_data_json or {})
+        if req.method == "POST" and "/session/export" in req.url
+        else None,
+    )
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        _wait_for_held_route(e2e_page, held1, 1)
+        resp1 = held1[0].fetch()
+        assert resp1.status == 200
+        # User replaces selection bei -> der before Save reply finishes
+        tr1.nth(0).click()
+        tr1.nth(1).click()
+        held1[0].fulfill(response=resp1)
+        _wait_save_idle(e2e_page)
+        e2e_page.wait_for_function("() => !document.getElementById('kw-btn-export').disabled")
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert _sorted_words(e2e_world, zid1)[0]["word_destination"] == "edited-pri"
+    assert export_reqs_1 == [], f"F18 drift: Export dispatched despite selection replacement: {export_reqs_1}"
+    assert _f18_read_all_tsv_rows(e2e_world.favorites_dir) == [], (
+        f"F18 drift: TSV written after selection replacement: {_f18_read_all_tsv_rows(e2e_world.favorites_dir)}"
+    )
+    # User's newer checkbox choices remain intact (bei deselected, der selected) for a fresh export
+    expect(tr1.nth(0)).to_have_attribute("data-selected", "0")
+    expect(tr1.nth(1)).to_have_attribute("data-selected", "1")
+
+    # Case 2 (exportplus): Add Haus to bei while Export waits for preflight Save reply
+    zid2 = "20261228151305"
+    _seed_beim_session_for_f9(e2e_world, zid2)
+    e2e_world.open_desk(e2e_page, zid2, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    tr2 = e2e_page.get_by_test_id("kw-lemma-row")
+    tr2.nth(0).click()
+    e2e_world.flush_pending_saves(e2e_page)
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "first-edit", row_index=0)
+
+    held2: list = []
+    export_reqs_2: list[dict] = []
+
+    def _hold_first_2(route) -> None:
+        if not held2:
+            held2.append(route)
+        else:
+            route.continue_()
+
+    e2e_page.route("**/session/save", _hold_first_2)
+    e2e_page.on(
+        "request",
+        lambda req: export_reqs_2.append(req.post_data_json or {})
+        if req.method == "POST" and "/session/export" in req.url
+        else None,
+    )
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        _wait_for_held_route(e2e_page, held2, 1)
+        resp2 = held2[0].fetch()
+        assert resp2.status == 200
+        # User adds Haus (row 2) before Save reply finishes
+        tr2.nth(2).click()
+        held2[0].fulfill(response=resp2)
+        _wait_save_idle(e2e_page)
+        e2e_page.wait_for_function("() => !document.getElementById('kw-btn-export').disabled")
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    assert _sorted_words(e2e_world, zid2)[0]["word_destination"] == "first-edit"
+    assert export_reqs_2 == [], f"F18 drift: Export dispatched despite added Haus: {export_reqs_2}"
+    assert _f18_read_all_tsv_rows(e2e_world.favorites_dir) == []
+    expect(tr2.nth(2)).to_have_attribute("data-selected", "1")
+
+
+def test_save_admission_f18_ui_valid_export_resend_rename_and_post_delete_controls(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F18 UI controls: unchanged edit+Export, proven rename to neben/pri, valid Resend, & post-delete Baum export."""
+    import csv
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import _edit_cell_and_enter, _wait_for_held_route
+
+    def _tsv_rows_for_zid(zid_val: str) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for path in sorted(e2e_world.favorites_dir.rglob(f"{zid_val}*.tsv")):
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                for item in csv.DictReader(stream, delimiter="\t"):
+                    out.append((item.get("WordSource", ""), item.get("WordDestination", "")))
+        return out
+
+    # Control 1 (control_export): Unchanged selection with pending edit during held Save exports [('bei', 'edited-pri')]
+    zid1 = "20261228151306"
+    _seed_beim_session_for_f9(e2e_world, zid1)
+    e2e_world.open_desk(e2e_page, zid1, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").nth(0).click()
+    e2e_world.flush_pending_saves(e2e_page)
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "edited-pri", row_index=0)
+
+    held: list = []
+    e2e_page.route("**/session/save", lambda route: held.append(route), times=1)
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        _wait_for_held_route(e2e_page, held, 1)
+        resp_s = held[0].fetch()
+        assert resp_s.status == 200
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            held[0].fulfill(response=resp_s)
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert _tsv_rows_for_zid(zid1) == [("bei", "edited-pri")]
+
+    # Control 2 (expnormal): Proven local rename bei -> neben during Export yields [('neben', 'pri')] and no 'art'
+    zid2 = "20261228151307"
+    _seed_beim_session_for_f9(e2e_world, zid2)
+    e2e_world.open_desk(e2e_page, zid2, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").nth(0).click()
+    e2e_world.flush_pending_saves(e2e_page)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "neben", row_index=0)
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("kw-btn-export").click()
+    assert _tsv_rows_for_zid(zid2) == [("neben", "pri")]
+
+    # Control 3: Explicit Resend with unchanged valid targets exports exact row once
+    zid3 = "20261228151308"
+    _seed_beim_session_for_f9(e2e_world, zid3)
+    e2e_world.open_desk(e2e_page, zid3, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").nth(0).click()
+    e2e_world.flush_pending_saves(e2e_page)
+    e2e_page.route(
+        "**/session/export",
+        lambda route: route.fulfill(status=502, content_type="text/plain", body="gateway error"),
+        times=1,
+    )
+    e2e_page.get_by_test_id("kw-btn-export").click()
+    resend3 = e2e_page.get_by_test_id("kw-export-resend")
+    expect(resend3).to_be_visible()
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+        resend3.click()
+    assert _tsv_rows_for_zid(zid3) == [("bei", "pri")]
+
+    # Control 4 (afterdelexport): Delete Haus, Save (no reload), select Baum, Export -> [('Baum', 'Baum-original')]
+    zid4 = "20261228151309"
+    rows_3 = [
+        ["0", v, v, v, f"{v}-original", "", "", "n.", "n", str(i), f"{v}.", f"{v} sentence.", "0"]
+        for i, v in enumerate(["Haus", "Baum", "Kind"], 1)
+    ]
+    e2e_world.seed_session(zid4, "Haus.\nBaum.\nKind.", rows_3)
+    e2e_world.open_desk(e2e_page, zid4, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    e2e_page.get_by_test_id("kw-btn-delete").click()
+    assert e2e_page.evaluate("window.onSaveClick(false)") is True
+    e2e_page.get_by_test_id("kw-tab-chip-3").click()
+    expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Baum")
+    e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("kw-btn-export").click()
+    assert _tsv_rows_for_zid(zid4) == [("Baum", "Baum-original")]

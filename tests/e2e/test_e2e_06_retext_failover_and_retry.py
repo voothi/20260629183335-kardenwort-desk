@@ -295,3 +295,197 @@ def test_e2e_06_task_5_5_real_92col_retext_and_retry_dual_destinations_and_late_
         _restore_opt("pipeline", "text_reprocess_provider", orig_reproc)
         _restore_opt("translation", "translation_max_retries", orig_retries)
         e2e_world.twins.translation._translate_fn = orig_fn
+
+
+def _seed_beim_failed_for_f20(e2e_world: E2EWorld, zid: str) -> None:
+    e2e_world.adapter.save_session(
+        session_zid=zid,
+        slug=f"beim-f20-{zid}",
+        source_language="de",
+        target_language="ru",
+        text_mode="multi",
+        source_raw_text="Beim Haus.\nDer Baum.",
+        sentences=[
+            {
+                "session_zid": zid, "sentence_index": 1,
+                "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+                "sentence_destination2": "U doma.", "text_provenance": "live:google",
+            },
+            {
+                "session_zid": zid, "sentence_index": 2,
+                "sentence_source": "Der Baum.", "sentence_destination": "Derevo.",
+                "sentence_destination2": "Derevo.", "text_provenance": "live:google",
+            },
+        ],
+        words=[
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                "pos": "ADP", "word_destination": "[Error: 429 Too Many Requests]",
+                "word_provenance": None, "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                "pos": "DET", "word_destination": "art",
+                "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 1, "token_order": 1,
+                "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                "pos": "NOUN", "word_destination": "dom",
+                "word_provenance": "live:google", "selected": 0,
+            },
+            {
+                "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                "pos": "NOUN", "word_destination": "derevo",
+                "word_provenance": "live:google", "selected": 0,
+            },
+        ],
+    )
+
+
+def test_save_admission_f20_ui_stale_row_retry_and_stale_reword_after_name_reuse(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F20 UI RED: Stale programmatic retryRow & stale Re-word after name reuse refuse before provider work."""
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import _edit_cell_and_enter, _sorted_words
+    from tests.e2e.test_e2e_08_export_and_toolbar_outcomes import _seed_beim_session_for_f9
+
+    e2e_world.config.set("pipeline", "lemma_reprocess_provider", "deepl")
+
+    # Case 1: Programmatic retryRow(0, null) on stale failed bei after Window B renames bei -> neben, der -> bei
+    zid1 = "20261228151401"
+    _seed_beim_failed_for_f20(e2e_world, zid1)
+    e2e_world.open_desk(e2e_page, zid1, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    words0 = _sorted_words(e2e_world, zid1)
+    id_bei, id_der = words0[0]["id"], words0[1]["id"]
+
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid1, wait_sse=True)
+        for idx, new_name in ((0, "neben"), (1, "bei")):
+            _edit_cell_and_enter(page_b, "kw-cell-lemma", new_name, row_index=idx)
+            assert page_b.evaluate("window.onSaveClick(false)") is True
+
+        e2e_world.twins.translation.requests.clear()
+        with e2e_page.expect_response(lambda r: "/session/retry" in r.url) as retry_reply:
+            e2e_page.evaluate("() => window.retryRow(0, null)")
+        sent_body = retry_reply.value.request.post_data_json or {}
+        assert retry_reply.value.status in (400, 409), (retry_reply.value.status, sent_body, retry_reply.value.text())
+        assert e2e_world.twins.translation.requests == [], (
+            f"F20: Provider called for stale Retry: {e2e_world.twins.translation.requests}"
+        )
+        tcoords = sent_body.get("target_coordinates") or []
+        assert tcoords and tcoords[0].get("word_id") == id_bei, sent_body
+
+        words_after = _sorted_words(e2e_world, zid1)
+        w1 = next(w for w in words_after if w["id"] == id_bei)
+        w2 = next(w for w in words_after if w["id"] == id_der)
+        assert w1["lemma"] == "neben" and w1["word_destination"] == "[Error: 429 Too Many Requests]", w1
+        assert w2["lemma"] == "bei" and w2["word_destination"] == "art" and w2["selected"] == 0, w2
+        assert w2.get("word_provenance") == "live:google", w2
+
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-cell-translation").nth(1)).to_have_text("art")
+    finally:
+        page_b.close()
+
+    # Case 2 (stalerw control): Re-word after name reuse without ordinal shift refuses before touching former der
+    zid2 = "20261228151402"
+    _seed_beim_session_for_f9(e2e_world, zid2)
+    e2e_world.open_desk(e2e_page, zid2, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+    e2e_page.get_by_test_id("kw-lemma-row").first.click()
+    e2e_world.flush_pending_saves(e2e_page)
+
+    page_c = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_c, zid2, wait_sse=True)
+        for idx, new_name in ((0, "neben"), (1, "bei")):
+            _edit_cell_and_enter(page_c, "kw-cell-lemma", new_name, row_index=idx)
+            assert page_c.evaluate("window.onSaveClick(false)") is True
+
+        e2e_world.twins.translation.requests.clear()
+        with e2e_page.expect_response(lambda r: "/session/reword" in r.url) as rw_reply:
+            e2e_page.get_by_test_id("kw-btn-reword").click()
+        assert rw_reply.value.status in (400, 409), (rw_reply.value.status, rw_reply.value.text())
+        assert e2e_world.twins.translation.requests == []
+        assert _sorted_words(e2e_world, zid2)[1]["word_destination"] == "art"
+    finally:
+        page_c.close()
+
+
+def test_save_admission_f20_ui_valid_retry_control(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F20 UI positive control: unchanged failed 429 owner recovers cleanly without touching healthy sibling der."""
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import _sorted_words
+
+    zid = "20261228151403"
+    _seed_beim_failed_for_f20(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+
+    e2e_world.twins.translation.requests.clear()
+    with e2e_page.expect_response(lambda r: "/session/retry" in r.url and r.status == 200):
+        e2e_page.evaluate("() => window.retryRow(0, null)")
+
+    assert len(e2e_world.twins.translation.requests) == 1
+    words = _sorted_words(e2e_world, zid)
+    assert words[0]["lemma"] == "bei" and "[Error:" not in words[0]["word_destination"], words[0]
+    assert words[1]["lemma"] == "der" and words[1]["word_destination"] == "art", words[1]
+    assert words[1].get("word_provenance") == "live:google", words[1]
+
+    e2e_world.reload_desk(e2e_page)
+    expect(e2e_page.get_by_test_id("kw-cell-translation").nth(0)).to_have_text(words[0]["word_destination"])
+    expect(e2e_page.get_by_test_id("kw-cell-translation").nth(1)).to_have_text("art")
+
+
+def test_save_admission_f20_ui_newer_edit_during_retry_preserved(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F20 UI: Newer manual edit entered while programmatic row Retry is in flight survives late provider reply."""
+    import threading
+    from tests.e2e.test_e2e_04_edit_save_and_overview_cqrs import _edit_cell_and_enter, _sorted_words
+
+    zid = "20261228151404"
+    _seed_beim_failed_for_f20(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    e2e_page.get_by_test_id("kw-tab-chip-2").click()
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_fn = e2e_world.twins.translation._translate_fn
+
+    def _gated_translate(provider: str, text: str, src: str, tgt: str) -> str:
+        entered.set()
+        release.wait(10.0)
+        return f"{provider}: {text}"
+
+    e2e_world.twins.translation._translate_fn = _gated_translate
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+        with e2e_page.expect_response(lambda r: "/session/retry" in r.url) as retry_resp:
+            e2e_page.evaluate("() => { window.retryRow(0, null); }")
+            assert entered.wait(5.0), "Retry did not reach translation twin"
+            # While Retry provider is in flight, Window B commits a manual correction on bei
+            _edit_cell_and_enter(page_b, "kw-cell-translation", "manual-fix-during-retry", row_index=0)
+            assert page_b.evaluate("window.onSaveClick(false)") is True
+            release.set()
+        assert retry_resp.value.status in (200, 409), (retry_resp.value.status, retry_resp.value.text())
+        words = _sorted_words(e2e_world, zid)
+        assert words[0]["word_destination"] == "manual-fix-during-retry", (
+            f"F20: Late Retry overwrote newer manual edit: {words}"
+        )
+        assert words[1]["word_destination"] == "art"
+    finally:
+        release.set()
+        e2e_world.twins.translation._translate_fn = orig_fn
+        page_b.close()

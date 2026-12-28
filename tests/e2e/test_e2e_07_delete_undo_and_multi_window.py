@@ -2928,3 +2928,92 @@ def test_save_admission_f16_ui_concurrent_same_field_409_draft_and_safe_undo(
         assert sorted_words(e2e_world, zid_other)[0]["word_destination"] == "other-session-ok"
     finally:
         page_b.close()
+
+
+def test_save_admission_f17_ui_delete_commits_active_edit_and_respects_save_fence(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """F17/D12 UI RED: onDeleteClick commits/validates active inline edit first & refuses over unresolved Save."""
+    edit_cell, pending_deltas, shortcut, _seed_beim, sorted_words, wait_held, wait_idle = _sa1b_helpers()
+
+    # 1. Active valid inline translation edit (editor open, no Enter) -> programmatic onDeleteClick commits edit first
+    zid_a = e2e_world.seed_two_sentence_session("20261228151110")
+    e2e_world.open_desk(e2e_page, zid_a, wait_sse=True)
+    row0 = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    row0.get_by_test_id("kw-cell-translation").dblclick()
+    editor = e2e_page.get_by_test_id("kw-cell-editor")
+    expect(editor).to_be_visible()
+    editor.fill("edited-before-delete")
+    # Invoke onDeleteClick while editor is still active (simulating Delete command before blur)
+    e2e_page.evaluate("() => window.onDeleteClick()")
+    expect(row0).to_be_hidden()
+    deltas_after_del = pending_deltas(e2e_page)
+    assert e2e_page.get_by_test_id("kw-cell-editor").count() == 0, (
+        "onDeleteClick left inline editor open without committing active edit"
+    )
+    assert any(
+        d.get("column") == "WordDestination" and d.get("value") == "edited-before-delete"
+        for d in deltas_after_del
+    ), f"onDeleteClick dropped active inline edit from pending deltas: {deltas_after_del}"
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as save_del_reply:
+        e2e_page.get_by_test_id("kw-btn-save").click()
+    assert save_del_reply.value.status == 200, (
+        "onDeleteClick must commit active edit before Delete so Save succeeds: "
+        f"status={save_del_reply.value.status} req={save_del_reply.value.request.post_data_json}"
+    )
+    wait_idle(e2e_page)
+    # Undo Delete + Save MUST restore the committed translation 'edited-before-delete', and Baum stays untouched
+    shortcut(e2e_page, "Control+z")
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url) as save_del_reply:
+        e2e_page.get_by_test_id("kw-btn-save").click()
+    assert save_del_reply.value.status == 200, (
+        "onDeleteClick must commit active edit before Delete so Save succeeds: "
+        f"status={save_del_reply.value.status} req={save_del_reply.value.request.post_data_json}"
+    )
+    wait_idle(e2e_page)
+    words_a = sorted_words(e2e_world, zid_a)
+    assert words_a[0]["word_destination"] == "edited-before-delete", (
+        f"onDeleteClick did not commit active inline edit before deleting: {words_a}"
+    )
+    assert words_a[1]["lemma"] == "Baum" and words_a[1]["word_destination"] == "дерево"
+
+    # 2. Active INVALID blank lemma in editor -> onDeleteClick validates first & refuses blind delete
+    zid_b = e2e_world.seed_two_sentence_session("20261228151111")
+    e2e_world.open_desk(e2e_page, zid_b, wait_sse=True)
+    row0_b = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0_b.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    row0_b.get_by_test_id("kw-cell-lemma").dblclick()
+    editor_b = e2e_page.get_by_test_id("kw-cell-editor")
+    expect(editor_b).to_be_visible()
+    editor_b.fill("   ")
+    e2e_page.evaluate("() => window.onDeleteClick()")
+    expect(row0_b).to_be_visible()
+    assert [w["lemma"] for w in sorted_words(e2e_world, zid_b)] == ["Haus", "Baum"]
+
+    # 3. Unresolved ordinary Save fence -> Delete refuses execution without hiding or deleting selected row
+    zid_c = e2e_world.seed_two_sentence_session("20261228151112")
+    e2e_world.open_desk(e2e_page, zid_c, wait_sse=True)
+    row0_c = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0_c.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    edit_cell(e2e_page, "kw-cell-lemma", "Heim")
+
+    held: list = []
+    e2e_page.route("**/session/save", lambda route: held.append(route), times=1)
+    try:
+        e2e_page.evaluate("() => { window.__f17DelSave = window.onSaveClick(false); }")
+        wait_held(e2e_page, held, 1)
+        resp_c = held[0].fetch()
+        assert resp_c.status == 200
+        held[0].abort("failed")
+        wait_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    e2e_page.get_by_test_id("kw-btn-delete").click()
+    expect(row0_c).to_be_visible()
+    assert [w["lemma"] for w in sorted_words(e2e_world, zid_c)] == ["Heim", "Baum"]

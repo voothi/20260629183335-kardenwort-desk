@@ -1911,3 +1911,541 @@ FinishDisabled() {
     assert not marker.exists()
     assert store.get("default_language") == "de"
     assert ahk_world.config_file.read_bytes() == before_ini
+
+
+_D13_ACTION_SPECS: dict[str, dict[str, str]] = {
+    "save": {
+        "func": "ActionSaveStartIO",
+        "path": "/session/save",
+        "ok_event": "EV_SAVE_SUCCESS",
+        "fail_event": "EV_SAVE_FAILED",
+        "cli_subcmd": "edit-save",
+        "valid_body": '{"status":"success","session_zid":"20261228153324","fingerprint":"fp-d13"}',
+    },
+    "export": {
+        "func": "ActionExportStartIO",
+        "path": "/session/export",
+        "ok_event": "EV_EXPORT_DONE",
+        "fail_event": "EV_EXPORT_FAILED",
+        "cli_subcmd": "export --selection-manifest",
+        "valid_body": (
+            '{"status":"success","session_zid":"20261228153324",'
+            '"delivery_state":"favorites_saved","exported_count":1,"import_started":false}'
+        ),
+    },
+    "retext": {
+        "func": "ActionRetextStartIO",
+        "path": "/session/retext",
+        "ok_event": "EV_RETEXT_DONE",
+        "fail_event": "EV_RETEXT_FAILED",
+        "cli_subcmd": "retext --selection-manifest",
+        "valid_body": '{"status":"success","session_zid":"20261228153324","sentences":{"1":"S1"}}',
+    },
+    "reword": {
+        "func": "ActionReprocessStartIO",
+        "path": "/session/reword",
+        "ok_event": "EV_REPROCESS_DONE",
+        "fail_event": "EV_REPROCESS_FAILED",
+        "cli_subcmd": "reprocess --selection-manifest",
+        "valid_body": '{"status":"success","session_zid":"20261228153324","updated_rows":1}',
+    },
+}
+
+
+def _d13_unused_loopback_port() -> int:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _d13_run_native_action_probe(
+    ahk_env: AhkEnv,
+    case_dir: Path,
+    *,
+    action: str,
+    port: int,
+    token: str = AHK_TOKEN,
+    cli_exit_code: int = 0,
+) -> dict[str, Any]:
+    spec = _D13_ACTION_SPECS[action]
+    case_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = case_dir / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+    needed = (
+        "FormatHttpHost",
+        "BuildEndpointBaseUrl",
+        "SanitizeDiagnostic",
+        "ResolveControllerEndpoint",
+        "_ExtractHttpErrorCode",
+        "JSON_Stringify",
+        "SendControllerRequest",
+        spec["func"],
+    )
+    extracted = "\n".join(_extract_ahk_function(ahk_env.source, fn) for fn in needed if f"\n{fn}(" in ahk_env.source)
+    out_file = case_dir / "result.json"
+
+    harness = f"""#Requires AutoHotkey v2.0
+#NoTrayIcon
+#SingleInstance Off
+global G_ServerHost := "127.0.0.1"
+global G_ServerPort := {port}
+global G_ControllerPort := {port}
+global G_ServerApiKey := "{token}"
+global G_FsmTestMode := false
+global EV_SAVE_SUCCESS := "EV_SAVE_SUCCESS"
+global EV_SAVE_FAILED := "EV_SAVE_FAILED"
+global EV_EXPORT_DONE := "EV_EXPORT_DONE"
+global EV_EXPORT_FAILED := "EV_EXPORT_FAILED"
+global EV_RETEXT_DONE := "EV_RETEXT_DONE"
+global EV_RETEXT_FAILED := "EV_RETEXT_FAILED"
+global EV_REPROCESS_DONE := "EV_REPROCESS_DONE"
+global EV_REPROCESS_FAILED := "EV_REPROCESS_FAILED"
+global EV_SAVE_CLICK := "EV_SAVE_CLICK"
+global G_DeskPythonPath := "fake-python"
+global G_DeskScriptPath := "fake-desk.py"
+global G_LastControllerError := ""
+global G_CliCount := 0
+global G_LastCliCmd := ""
+global G_Events := []
+global G_LastPayloadStatus := ""
+global G_LastPayloadAsync := -1
+global G_MsgBoxCount := 0
+
+class FakeBrowser {{
+    captureSaveSnapshot() {{
+        return '[{{"row_id":0,"sentence_idx":1,"token_order":0,"column":"WordSource","value":"Heim"}}]'
+    }}
+    startPolling() {{
+    }}
+}}
+UpdateStatus(*) {{
+}}
+WatchFile(*) {{
+}}
+WorkerWatchdogTimeout(*) {{
+}}
+KardenMsgBox(*) {{
+    global G_MsgBoxCount
+    G_MsgBoxCount += 1
+}}
+B64Decode(val) {{
+    return val
+}}
+FsmDispatch(g, ev, payload := 0) {{
+    global G_Events, G_LastPayloadStatus, G_LastPayloadAsync
+    G_Events.Push(ev)
+    if (payload is Map) {{
+        if payload.Has("status")
+            G_LastPayloadStatus := String(payload["status"])
+    }} else if IsObject(payload) {{
+        if payload.HasProp("status")
+            G_LastPayloadStatus := String(payload.status)
+        if payload.HasProp("isAsync")
+            G_LastPayloadAsync := payload.isAsync ? 1 : 0
+    }}
+}}
+RunSilent(cmd, &out, &err) {{
+    global G_CliCount, G_LastCliCmd
+    G_CliCount += 1
+    G_LastCliCmd := cmd
+    out := '{{"status":"success","message":"offline-cli-ok","delivery_state":"favorites_saved","exported_count":1}}'
+    err := "CLI boundary counted only"
+    return {cli_exit_code}
+}}
+
+g := {{
+    TextMode: "multi",
+    CurrentStatusText: "",
+    TimerWorkerWatchdog: "",
+    FsmMemory: Map(
+        "ExportSelection", "[0]",
+        "PendingRetext", false,
+        "RetextSelection", "[0]",
+        "PendingReprocess", false,
+        "ReprocessSelection", "[0]"
+    ),
+    wb: {{document: {{parentWindow: FakeBrowser()}}}},
+    ZID: "20261228153324",
+    Lang: "de",
+    TsvPath: A_Temp "\\unused.tsv"
+}}
+{spec["func"]}(g, 0)
+evJoined := ""
+for idx, ev in G_Events {{
+    evJoined .= (idx > 1 ? "," : "") ev
+}}
+res := '{{"cli":' G_CliCount
+    . ',"events":' JSON_Stringify(evJoined)
+    . ',"payload_status":' JSON_Stringify(G_LastPayloadStatus)
+    . ',"payload_async":' G_LastPayloadAsync
+    . ',"last_cli_cmd":' JSON_Stringify(G_LastCliCmd)
+    . ',"diag":' JSON_Stringify(G_LastControllerError)
+    . ',"msgbox":' G_MsgBoxCount '}}'
+try FileDelete("{out_file}")
+FileAppend(res, "{out_file}", "UTF-8-RAW")
+ExitApp(0)
+""" + "\n" + jp_text + "\n" + extracted
+
+    script = case_dir / "d13_probe.ahk"
+    script.write_text(harness, encoding="utf-8")
+    env = dict(os.environ)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    proc = subprocess.run(
+        [str(ahk_env.exe), "/ErrorStdOut", str(script)],
+        cwd=str(temp_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    parsed = json.loads(out_file.read_text(encoding="utf-8"))
+    leftover = sorted(p.name for p in temp_dir.glob("karden_*"))
+    parsed["leftover_tmp"] = leftover
+    return parsed
+
+
+def _d13_run_persist_selection_probe(
+    ahk_env: AhkEnv,
+    case_dir: Path,
+    *,
+    port: int,
+    token: str = AHK_TOKEN,
+) -> str:
+    case_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = case_dir / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+    needed = (
+        "FormatHttpHost",
+        "BuildEndpointBaseUrl",
+        "SanitizeDiagnostic",
+        "ResolveControllerEndpoint",
+        "_ExtractHttpErrorCode",
+        "JSON_Stringify",
+        "SendControllerRequest",
+        "OnAhkCall",
+    )
+    extracted = "\n".join(_extract_ahk_function(ahk_env.source, fn) for fn in needed if f"\n{fn}(" in ahk_env.source)
+    out_file = case_dir / "persist_out.txt"
+
+    harness = f"""#Requires AutoHotkey v2.0
+#NoTrayIcon
+#SingleInstance Off
+global G_ServerHost := "127.0.0.1"
+global G_ServerPort := {port}
+global G_ControllerPort := {port}
+global G_ServerApiKey := "{token}"
+global G_LastControllerError := ""
+global EV_DIRTY := "DIRTY", EV_CLEAN := "CLEAN"
+GuiClose(*) {{
+}}
+KardenMsgBox(*) {{
+}}
+FsmDispatch(*) {{
+}}
+UpdateButtonState(*) {{
+}}
+UpdateStatus(*) {{
+}}
+g := {{ZID: "20261228153324", Lang: "de", TsvPath: A_Temp "\\unused.tsv", FsmMemory: Map()}}
+payload := '{{"session_zid":"20261228153324","language":"de","deltas":['
+    . '{{"row_id":0,"sentence_idx":1,"token_order":0,"column":"DeskSelected","value":"1"}}]}}'
+ret := OnAhkCall(g, "persist_selection", payload)
+try FileDelete("{out_file}")
+FileAppend(String(ret), "{out_file}", "UTF-8-RAW")
+ExitApp(0)
+""" + "\n" + jp_text + "\n" + extracted
+
+    script = case_dir / "d13_persist_probe.ahk"
+    script.write_text(harness, encoding="utf-8")
+    env = dict(os.environ)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    proc = subprocess.run(
+        [str(ahk_env.exe), "/ErrorStdOut", str(script)],
+        cwd=str(temp_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return out_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("action", ["save", "export", "retext", "reword"])
+def test_ahk_save_admission_d13_valid_200_and_proven_offline_controls(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+    action: str,
+) -> None:
+    """D13 native control: valid HTTP 200 uses 0 CLI calls (distinguishing async export); proven offline falls back."""
+    spec = _D13_ACTION_SPECS[action]
+    received: list[tuple[str, dict[str, Any]]] = []
+    reply_state: dict[str, bytes] = {"body": spec["valid_body"].encode("utf-8")}
+
+    class _ValidHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            received.append((self.path, json.loads(raw.decode("utf-8"))))
+            body = reply_state["body"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(_ValidHandler)
+    server.start()
+    try:
+        # 1. Valid HTTP 200 -> 0 CLI invocations, exact success event, clean temp dir
+        res_ok = _d13_run_native_action_probe(
+            ahk_env, tmp_path / f"{action}_200_valid", action=action, port=server.server_port
+        )
+        assert len(received) == 1 and received[0][0] == spec["path"], (action, received)
+        assert res_ok["cli"] == 0, (action, res_ok)
+        assert res_ok["events"] == spec["ok_event"], (action, res_ok)
+        assert res_ok["leftover_tmp"] == [], (action, res_ok)
+
+        # For Export, verify async import_started=true is distinguishable from completed favorites_saved
+        if action == "export":
+            assert res_ok["payload_async"] == 0, res_ok
+            reply_state["body"] = json.dumps(
+                {
+                    "status": "success",
+                    "session_zid": "20261228153324",
+                    "delivery_state": "import_started",
+                    "exported_count": 1,
+                    "import_started": True,
+                    "pid": 4321,
+                    "log": "fake.log",
+                }
+            ).encode("utf-8")
+            res_async = _d13_run_native_action_probe(
+                ahk_env, tmp_path / "export_200_async", action="export", port=server.server_port
+            )
+            assert res_async["cli"] == 0 and res_async["events"] == spec["ok_event"], res_async
+            assert res_async["payload_async"] == 1, res_async
+            assert res_async["leftover_tmp"] == [], res_async
+    finally:
+        server.server_close()
+
+    # 2. Proven offline (unbound loopback port, 0 HTTP receipts) -> at most 1 CLI fallback with expected subcommand
+    closed_port = _d13_unused_loopback_port()
+    res_off = _d13_run_native_action_probe(
+        ahk_env, tmp_path / f"{action}_offline", action=action, port=closed_port, cli_exit_code=0
+    )
+    assert res_off["cli"] == 1, (action, res_off)
+    assert spec["cli_subcmd"] in res_off["last_cli_cmd"], (action, res_off)
+    assert res_off["leftover_tmp"] == [], (action, res_off)
+
+
+@pytest.mark.parametrize("action", ["save", "export", "retext", "reword"])
+def test_ahk_save_admission_d13_refusals_and_uncertainty_forbid_cli_fallback(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+    action: str,
+) -> None:
+    """D13 native RED: 400/403/404/409, confirmed-commit timeout, & unusable 200 MUST produce 0 CLI fallbacks."""
+    spec = _D13_ACTION_SPECS[action]
+    mode_state: dict[str, Any] = {"mode": "400", "release": threading.Event(), "received": [], "committed": 0}
+
+    class _FaultHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length) if length else b"{}"
+            mode_state["received"].append((self.path, json.loads(raw.decode("utf-8"))))
+            mode = mode_state["mode"]
+            if mode == "timeout_committed":
+                mode_state["committed"] += 1
+                mode_state["release"].wait(7.0)
+                return
+            if mode == "200_empty":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if mode == "200_empty_obj":
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if mode == "200_non_json":
+                body = b"<html>gateway-corrupt</html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            code = int(mode)
+            err_map = {400: "INVALID_PAYLOAD", 403: "UNAUTHORIZED", 404: "NOT_FOUND", 409: "ROW_STALE"}
+            body = json.dumps({"status": "error", "error_code": err_map[code], "message": f"refused {code}"}).encode(
+                "utf-8"
+            )
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(_FaultHandler)
+    server.start()
+    observations: dict[str, dict[str, Any]] = {}
+    try:
+        modes = ("400", "403", "404", "409", "timeout_committed", "200_empty", "200_empty_obj", "200_non_json")
+        for mode in modes:
+            mode_state["mode"] = mode
+            mode_state["received"].clear()
+            mode_state["committed"] = 0
+            mode_state["release"].clear()
+            try:
+                obs = _d13_run_native_action_probe(
+                    ahk_env, tmp_path / f"{action}_{mode}", action=action, port=server.server_port, cli_exit_code=1
+                )
+            finally:
+                mode_state["release"].set()
+            obs["http_received"] = len(mode_state["received"])
+            obs["server_committed"] = mode_state["committed"]
+            observations[mode] = obs
+    finally:
+        mode_state["release"].set()
+        server.server_close()
+
+    violations: list[str] = []
+    for mode, obs in observations.items():
+        if obs["http_received"] != 1:
+            violations.append(f"{mode}: expected 1 HTTP receipt, got {obs['http_received']}")
+        if obs["cli"] != 0:
+            violations.append(f"{mode}: forbidden CLI fallback count={obs['cli']} cmd={obs['last_cli_cmd']!r}")
+        if obs["events"] == spec["ok_event"]:
+            violations.append(f"{mode}: speculative success event {obs['events']!r} (status={obs['payload_status']!r})")
+        if obs["leftover_tmp"]:
+            violations.append(f"{mode}: leftover temp files {obs['leftover_tmp']}")
+    assert not violations, f"D13 violations for {action}: {violations} | observations={observations}"
+
+
+def test_ahk_save_admission_d13_persist_selection_classifies_refusal_timeout_and_malformed_200(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+) -> None:
+    """D13 persist_selection RED: distinguishes definite refusal vs post-dispatch timeout vs unusable 200 vs offline."""
+    mode_state: dict[str, Any] = {"mode": "200_valid", "release": threading.Event(), "received": 0}
+
+    class _PersistHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            mode_state["received"] += 1
+            mode = mode_state["mode"]
+            if mode == "timeout_committed":
+                mode_state["release"].wait(7.0)
+                return
+            if mode == "200_valid":
+                body = b'{"status":"success","session_zid":"20261228153324","fingerprint":"fp-sel"}'
+                self.send_response(200)
+            elif mode == "200_empty":
+                body = b""
+                self.send_response(200)
+            elif mode == "200_empty_obj":
+                body = b"{}"
+                self.send_response(200)
+            elif mode == "200_non_json":
+                body = b"not-json"
+                self.send_response(200)
+            else:
+                code = int(mode)
+                body = json.dumps({"status": "error", "error_code": "ROW_STALE", "message": "stale"}).encode("utf-8")
+                self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if body:
+                self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(_PersistHandler)
+    server.start()
+    raw_results: dict[str, str] = {}
+    try:
+        modes = (
+            "200_valid", "400", "403", "404", "409",
+            "timeout_committed", "200_empty", "200_empty_obj", "200_non_json",
+        )
+        for mode in modes:
+            mode_state["mode"] = mode
+            mode_state["release"].clear()
+            try:
+                raw_results[mode] = _d13_run_persist_selection_probe(
+                    ahk_env, tmp_path / f"persist_{mode}", port=server.server_port
+                )
+            finally:
+                mode_state["release"].set()
+    finally:
+        mode_state["release"].set()
+        server.server_close()
+
+    raw_results["offline"] = _d13_run_persist_selection_probe(
+        ahk_env, tmp_path / "persist_offline", port=_d13_unused_loopback_port()
+    )
+
+    # 1. Valid 200 control succeeds
+    valid_parsed = json.loads(raw_results["200_valid"])
+    assert valid_parsed.get("status") == "success", valid_parsed
+
+    # 2. Refusals (400/403/404/409) vs post-dispatch timeout vs unusable 200 vs offline MUST classify distinctly
+    violations: list[str] = []
+    for code in ("400", "403", "404", "409"):
+        try:
+            obj = json.loads(raw_results[code])
+        except Exception as exc:
+            violations.append(f"{code}: non-JSON {raw_results[code]!r} ({exc})")
+            continue
+        if obj.get("ok") is not False:
+            violations.append(f"{code}: expected ok=false, got {obj}")
+        if obj.get("outcome") != "refused" and obj.get("uncertain") is not False:
+            violations.append(f"{code}: missing explicit refusal classification in {obj}")
+
+    for unc_mode in ("timeout_committed", "200_empty", "200_empty_obj", "200_non_json"):
+        try:
+            obj = json.loads(raw_results[unc_mode])
+        except Exception as exc:
+            violations.append(f"{unc_mode}: non-JSON {raw_results[unc_mode]!r} ({exc})")
+            continue
+        if obj.get("ok") is not False:
+            violations.append(f"{unc_mode}: expected ok=false, got {obj}")
+        if obj.get("uncertain") is not True and obj.get("outcome") != "uncertain":
+            violations.append(f"{unc_mode}: missing explicit uncertain classification in {obj}")
+
+    off_obj = json.loads(raw_results["offline"])
+    if off_obj.get("ok") is not False or (
+        off_obj.get("outcome") != "offline" and off_obj.get("uncertain") is not False
+    ):
+        violations.append(f"offline: expected non-uncertain offline classification, got {off_obj}")
+
+    assert not violations, f"D13 persist_selection violations: {violations} | raw={raw_results}"

@@ -14792,3 +14792,161 @@ def test_save_admission_f13_tsv_rename_chain_both_orders_and_stale_fingerprint(t
         )
     assert wid_err.value.error_code == ErrorCode.INVALID_PAYLOAD
     assert tsv_stale.read_bytes() == raw_after_reuse
+
+
+def test_save_admission_f18_http_both_export_routes_reject_stale_owner_and_mixed_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F18 HTTP RED: Both /session/export & /api/v1/export reject stale/mixed word_id before selection/TSV/importer."""
+    import csv
+
+    with _AdminControllerFixture(tmp_path / "f18_http", token="f18-http-token") as fx:
+        cfg = fx.env["config"]
+        paths = fx.env["resolved_paths"]
+        fav_dir = tmp_path / "f18_http" / "favorites"
+        fav_dir.mkdir(parents=True, exist_ok=True)
+        cfg.set("settings", "favorites_dir", str(fav_dir))
+        cfg.set("settings", "favorites_prefix", "")
+        cfg.set("settings", "save_to_favorites_on_export", "true")
+        cfg.set("settings", "send_to_anki_after_export", "true")
+        paths["favorites_dir"] = fav_dir
+
+        importer_calls: list[dict[str, Any]] = []
+        monkeypatch.setattr(
+            desk,
+            "dispatch_export_import",
+            lambda *a, **kw: (importer_calls.append({"args": a, "kwargs": kw}) or (4242, "fake-import.log")),
+        )
+
+        db: KardenwortDB = fx.env["db"]
+        db_file = Path(paths["sqlite_db_path"])
+        zid = "20261228151320"
+        db.save_session_bundle(
+            session={
+                "zid": zid, "slug": f"beim-f18-{zid}",
+                "source_language": "de", "target_language": "ru",
+                "text_mode": "multi", "source_raw_text": "Beim Haus.\nDer Baum.",
+            },
+            sentences=[
+                {
+                    "session_zid": zid, "sentence_index": 1,
+                    "sentence_source": "Beim Haus.", "sentence_destination": "U doma.",
+                },
+                {
+                    "session_zid": zid, "sentence_index": 2,
+                    "sentence_source": "Der Baum.", "sentence_destination": "Derevo.",
+                },
+            ],
+            words=[
+                {
+                    "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "inflected_form": "Beim", "lemma": "bei",
+                    "pos": "ADP", "word_destination": "pri", "selected": 0,
+                },
+                {
+                    "session_zid": zid, "sentence_index": 1, "token_order": 0,
+                    "quotation": "Beim", "inflected_form": "Beim", "lemma": "der",
+                    "pos": "DET", "word_destination": "art", "selected": 0,
+                },
+                {
+                    "session_zid": zid, "sentence_index": 1, "token_order": 1,
+                    "quotation": "Haus", "inflected_form": "Haus", "lemma": "Haus",
+                    "pos": "NOUN", "word_destination": "dom", "selected": 0,
+                },
+                {
+                    "session_zid": zid, "sentence_index": 2, "token_order": 0,
+                    "quotation": "Baum", "inflected_form": "Baum", "lemma": "Baum",
+                    "pos": "NOUN", "word_destination": "derevo", "selected": 1,
+                },
+            ],
+        )
+
+        def _cold_words() -> list[dict[str, Any]]:
+            ro = KardenwortDB(db_path=db_file, read_only=True)
+            return sorted(ro.get_words_by_session(zid), key=lambda w: w["id"])
+
+        w0 = _cold_words()
+        id_bei, id_der, id_haus, id_baum = w0[0]["id"], w0[1]["id"], w0[2]["id"], w0[3]["id"]
+
+        # Seed a baseline published artifact via valid export of Baum so we prove previous bytes stay untouched
+        st_init, pay_init = _admin_json_request(
+            fx.base_url,
+            fx.token,
+            "POST",
+            "/session/export",
+            {
+                "session_zid": zid, "language": "de", "selected_row_ids": [3],
+                "target_coordinates": [{
+                    "sentence_idx": 2, "token_order": 0, "target_lemma": "Baum", "word_id": id_baum,
+                }],
+            },
+        )
+        assert st_init == 200, (st_init, pay_init)
+        assert len(importer_calls) == 1
+
+        # Reassign spelling: bei (id_bei) -> neben, der (id_der) -> bei
+        for wid, old_l, new_l, rid in ((id_bei, "bei", "neben", 0), (id_der, "der", "bei", 1)):
+            st_ren, pay_ren = _admin_json_request(
+                fx.base_url,
+                fx.token,
+                "POST",
+                "/session/save",
+                {
+                    "session_zid": zid, "language": "de",
+                    "deltas": [{
+                        "row_id": rid, "word_id": wid, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": old_l, "column": "WordSource", "value": new_l,
+                    }],
+                },
+            )
+            assert st_ren == 200, (old_l, new_l, st_ren, pay_ren)
+
+        fav_before = {str(p.relative_to(fav_dir)): p.read_bytes() for p in sorted(fav_dir.rglob("*.tsv"))}
+        words_before = [(w["id"], w["lemma"], w["selected"]) for w in _cold_words()]
+        imp_before = len(importer_calls)
+
+        # Both routes MUST reject stale single member AND mixed valid+stale batch before any effects
+        for route in ("/session/export", "/api/v1/export"):
+            stale_single = {
+                "session_zid": zid, "language": "de", "selected_row_ids": [0],
+                "target_coordinates": [{
+                    "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id_bei,
+                }],
+            }
+            st_s, pay_s = _admin_json_request(fx.base_url, fx.token, "POST", route, stale_single)
+            assert st_s in (400, 409), (route, "stale_single", st_s, pay_s)
+            assert [(w["id"], w["lemma"], w["selected"]) for w in _cold_words()] == words_before
+            assert {str(p.relative_to(fav_dir)): p.read_bytes() for p in sorted(fav_dir.rglob("*.tsv"))} == fav_before
+            assert len(importer_calls) == imp_before
+
+            mixed_batch = {
+                "session_zid": zid, "language": "de", "selected_row_ids": [0, 2],
+                "target_coordinates": [
+                    {"sentence_idx": 1, "token_order": 1, "target_lemma": "Haus", "word_id": id_haus},
+                    {"sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id_bei},
+                ],
+            }
+            st_m, pay_m = _admin_json_request(fx.base_url, fx.token, "POST", route, mixed_batch)
+            assert st_m in (400, 409), (route, "mixed_batch", st_m, pay_m)
+            assert [(w["id"], w["lemma"], w["selected"]) for w in _cold_words()] == words_before
+            assert {str(p.relative_to(fav_dir)): p.read_bytes() for p in sorted(fav_dir.rglob("*.tsv"))} == fav_before
+            assert len(importer_calls) == imp_before
+
+        # Positive control: Valid current targets (neben + Haus) succeed on both routes and never include 'art'
+        for idx_r, route in enumerate(("/session/export", "/api/v1/export"), 1):
+            valid_body = {
+                "session_zid": zid, "language": "de", "selected_row_ids": [0, 2],
+                "target_coordinates": [
+                    {"sentence_idx": 1, "token_order": 0, "target_lemma": "neben", "word_id": id_bei},
+                    {"sentence_idx": 1, "token_order": 1, "target_lemma": "Haus", "word_id": id_haus},
+                ],
+            }
+            st_v, pay_v = _admin_json_request(fx.base_url, fx.token, "POST", route, valid_body)
+            assert st_v == 200, (route, st_v, pay_v)
+            assert len(importer_calls) == imp_before + idx_r
+            exported_tsv = Path(pay_v["data"]["favorites_path"])
+            with exported_tsv.open(encoding="utf-8-sig", newline="") as stream:
+                out_pairs = [(r["WordSource"], r["WordDestination"]) for r in csv.DictReader(stream, delimiter="\t")]
+            assert out_pairs == [("neben", "pri"), ("Haus", "dom")], (route, out_pairs)
+            assert next(w for w in _cold_words() if w["id"] == id_der)["selected"] == 0

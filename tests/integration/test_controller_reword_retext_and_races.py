@@ -5140,3 +5140,295 @@ def test_save_admission_f16_http_concurrent_same_field_conflict_and_controls(tmp
             assert _step724_http_cold_state(db_path, owner2)[0][0]["word_destination"] == "other-dom"
         finally:
             events.EventDispatcher.get_instance().unregister(owner1, ch1)
+
+
+def test_save_admission_f19_http_reword_ownership_and_shifted_batch_rejection(tmp_path: Path) -> None:
+    """F19 HTTP RED: Stale/mixed word_id targets reject before provider; in-flight replacement protects sibling."""
+    with _reword_world(tmp_path, backend="sqlite", provider="deepl") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+
+        # 1. Stale single & mixed valid+stale batch after name reuse (bei -> neben, der -> bei)
+        zid1 = "20261228151220"
+        beim_rows = [
+            ["0", "Beim", "bei", "pri", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["0", "Beim", "der", "art", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["1", "Haus", "Haus", "dom", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["0", "Baum", "Baum", "derevo", "2", "Der Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, zid1, beim_rows)
+        w1 = _step724_http_cold_state(db_path, zid1)[0]
+        id_bei, id_der, id_haus = w1[0]["id"], w1[1]["id"], w1[2]["id"]
+
+        for wid, old_l, new_l, rid in ((id_bei, "bei", "neben", 0), (id_der, "der", "bei", 1)):
+            st_r, pay_r = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": zid1, "language": "de",
+                    "deltas": [{
+                        "row_id": rid, "word_id": wid, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": old_l, "column": "WordSource", "value": new_l,
+                    }],
+                },
+            )
+            assert st_r == 200, (st_r, pay_r)
+
+        env.trans_twin.requests.clear()
+        before_snap = _step724_http_cold_state(db_path, zid1)[0]
+        # Stale target referencing old word_id id_bei with reused lemma 'bei' -> MUST refuse with 0 provider calls
+        st_stale, pay_stale = _post_json(
+            env.port,
+            "/session/reword",
+            {
+                "session_zid": zid1, "language": "de", "sentence_idx": 1,
+                "target_coordinates": [{
+                    "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id_bei,
+                }],
+            },
+        )
+        assert st_stale in (400, 409), (st_stale, pay_stale)
+        assert env.trans_twin.requests == [], f"Provider called on stale Re-word: {env.trans_twin.requests}"
+        assert _step724_http_cold_state(db_path, zid1)[0] == before_snap
+
+        # Mixed valid (Haus) + stale (bei/id_bei) batch -> entire batch fails before provider work
+        st_mix, pay_mix = _post_json(
+            env.port,
+            "/session/reword",
+            {
+                "session_zid": zid1, "language": "de", "sentence_idx": 1,
+                "target_coordinates": [
+                    {"sentence_idx": 1, "token_order": 1, "target_lemma": "Haus", "word_id": id_haus},
+                    {"sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id_bei},
+                ],
+            },
+        )
+        assert st_mix in (400, 409), (st_mix, pay_mix)
+        assert env.trans_twin.requests == []
+        assert _step724_http_cold_state(db_path, zid1)[0] == before_snap
+
+        # 2. Target reassigned while provider call is in flight -> late result cannot overwrite replacement sibling
+        zid2 = "20261228151221"
+        _step724_http_seed_session(env, zid2, beim_rows)
+        w2 = _step724_http_cold_state(db_path, zid2)[0]
+        id2_bei, id2_der, id2_haus = w2[0]["id"], w2[1]["id"], w2[2]["id"]
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_fn = env.trans_twin._translate_fn
+
+        def _gated(provider: str, text: str, src: str, tgt: str) -> str:
+            entered.set()
+            release.wait(10.0)
+            return f"{provider}: {text}"
+
+        env.trans_twin._translate_fn = _gated
+        out_rw: list[tuple[int, dict[str, Any]]] = []
+        try:
+            t_rw = threading.Thread(
+                target=lambda: out_rw.append(
+                    _post_json(
+                        env.port,
+                        "/session/reword",
+                        {
+                            "session_zid": zid2, "language": "de", "sentence_idx": 1, "row_ids": [0],
+                            "target_coordinates": [{
+                                "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id2_bei,
+                            }],
+                        },
+                    )
+                )
+            )
+            t_rw.start()
+            assert entered.wait(5.0), "Re-word did not enter provider"
+            for wid, old_l, new_l, rid in ((id2_bei, "bei", "neben", 0), (id2_der, "der", "bei", 1)):
+                st_c, _ = _post_json(
+                    env.port,
+                    "/session/save",
+                    {
+                        "session_zid": zid2, "language": "de",
+                        "deltas": [{
+                            "row_id": rid, "word_id": wid, "sentence_idx": 1, "token_order": 0,
+                            "target_lemma": old_l, "column": "WordSource", "value": new_l,
+                        }],
+                    },
+                )
+                assert st_c == 200
+            release.set()
+            t_rw.join(timeout=10.0)
+        finally:
+            release.set()
+            env.trans_twin._translate_fn = orig_fn
+
+        w2_after = _step724_http_cold_state(db_path, zid2)[0]
+        assert next(w for w in w2_after if w["id"] == id2_der)["word_destination"] == "art", (
+            f"In-flight Re-word overwrote replacement sibling: {w2_after}"
+        )
+        # Subsequent valid Re-word on Haus still succeeds
+        st_sub, pay_sub = _post_json(
+            env.port,
+            "/session/reword",
+            {
+                "session_zid": zid2, "language": "de", "sentence_idx": 1, "row_ids": [2],
+                "target_coordinates": [{
+                    "sentence_idx": 1, "token_order": 1, "target_lemma": "Haus", "word_id": id2_haus,
+                }],
+            },
+        )
+        assert st_sub == 200, (st_sub, pay_sub)
+        w2_final = _step724_http_cold_state(db_path, zid2)[0]
+        assert next(w for w in w2_final if w["id"] == id2_haus)["word_destination"] == "deepl: Haus"
+
+        # 3. Positive controls: post-delete Baum (explicit target_coordinates + coherent legacy row_ids=[0])
+        zid3 = "20261228151222"
+        rows3 = [
+            ["0", "Haus", "Haus", "Haus-orig", "1", "Haus.", "H.", "", "", "0"],
+            ["0", "Baum", "Baum", "Baum-orig", "2", "Baum.", "B.", "", "", "0"],
+            ["0", "Kind", "Kind", "Kind-orig", "3", "Kind.", "K.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, zid3, rows3)
+        st_del, _ = _post_json(
+            env.port,
+            "/session/save",
+            {
+                "session_zid": zid3, "language": "de",
+                "deltas": [{
+                    "row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+                    "column": "_delete", "value": True,
+                }],
+            },
+        )
+        assert st_del == 200
+        st_leg, pay_leg = _post_json(
+            env.port, "/session/reword", {"session_zid": zid3, "language": "de", "sentence_idx": 2, "row_ids": [0]}
+        )
+        assert st_leg == 200, (st_leg, pay_leg)
+        w3_after = _step724_http_cold_state(db_path, zid3)[0]
+        assert [(w["lemma"], w["word_destination"]) for w in w3_after] == [
+            ("Baum", "deepl: Baum"),
+            ("Kind", "Kind-orig"),
+        ]
+
+
+def test_save_admission_f20_http_retry_ownership_and_late_result_protection(tmp_path: Path) -> None:
+    """F20 HTTP RED: Stale Retry word_id rejects before provider; late Retry protects manual fix & replacement."""
+    with _reword_world(tmp_path, backend="sqlite", provider="google") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        beim_failed = [
+            ["0", "Beim", "bei", "[Error: 429 Too Many Requests]", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["0", "Beim", "der", "art", "1", "Beim Haus.", "U doma.", "", "", "0"],
+            ["1", "Haus", "Haus", "dom", "1", "Beim Haus.", "U doma.", "", "", "0"],
+        ]
+
+        # 1. Stale Retry after name reuse (bei -> neben, der -> bei) rejects before provider work
+        zid1 = "20261228151420"
+        _step724_http_seed_session(env, zid1, beim_failed)
+        w1 = _step724_http_cold_state(db_path, zid1)[0]
+        id_bei, id_der = w1[0]["id"], w1[1]["id"]
+        for wid, old_l, new_l, rid in ((id_bei, "bei", "neben", 0), (id_der, "der", "bei", 1)):
+            st_r, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": zid1, "language": "de",
+                    "deltas": [{
+                        "row_id": rid, "word_id": wid, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": old_l, "column": "WordSource", "value": new_l,
+                    }],
+                },
+            )
+            assert st_r == 200
+
+        env.trans_twin.requests.clear()
+        snap1 = _step724_http_cold_state(db_path, zid1)[0]
+        st_stale, pay_stale = _post_json(
+            env.port,
+            "/session/retry",
+            {
+                "session_zid": zid1, "language": "de", "target_lang": "ru",
+                "target_coordinates": [{
+                    "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id_bei,
+                }],
+            },
+        )
+        assert st_stale in (400, 409), (st_stale, pay_stale)
+        assert env.trans_twin.requests == [], f"Provider called on stale Retry: {env.trans_twin.requests}"
+        assert _step724_http_cold_state(db_path, zid1)[0] == snap1
+
+        # 2. Valid Retry control repairs ONLY unchanged failed bei and preserves healthy der
+        zid2 = "20261228151421"
+        _step724_http_seed_session(env, zid2, beim_failed)
+        w2 = _step724_http_cold_state(db_path, zid2)[0]
+        id2_bei, id2_der = w2[0]["id"], w2[1]["id"]
+        env.trans_twin.requests.clear()
+        st_ok, pay_ok = _post_json(
+            env.port,
+            "/session/retry",
+            {
+                "session_zid": zid2, "language": "de", "target_lang": "ru",
+                "target_coordinates": [{
+                    "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id2_bei,
+                }],
+            },
+        )
+        assert st_ok == 200, (st_ok, pay_ok)
+        assert len(env.trans_twin.requests) == 1
+        w2_after = _step724_http_cold_state(db_path, zid2)[0]
+        assert "[Error:" not in next(w for w in w2_after if w["id"] == id2_bei)["word_destination"]
+        assert next(w for w in w2_after if w["id"] == id2_der)["word_destination"] == "art"
+
+        # 3. Manual correction saved while Retry provider is in flight MUST NOT be overwritten
+        zid3 = "20261228151422"
+        _step724_http_seed_session(env, zid3, beim_failed)
+        w3 = _step724_http_cold_state(db_path, zid3)[0]
+        id3_bei, id3_der = w3[0]["id"], w3[1]["id"]
+        entered = threading.Event()
+        release = threading.Event()
+        orig_fn = env.trans_twin._translate_fn
+
+        def _gated_retry(provider: str, text: str, src: str, tgt: str) -> str:
+            entered.set()
+            release.wait(10.0)
+            return f"{provider}: {text}"
+
+        env.trans_twin._translate_fn = _gated_retry
+        retry_out: list[tuple[int, dict[str, Any]]] = []
+        try:
+            t_rt = threading.Thread(
+                target=lambda: retry_out.append(
+                    _post_json(
+                        env.port,
+                        "/session/retry",
+                        {
+                            "session_zid": zid3, "language": "de", "target_lang": "ru",
+                            "target_coordinates": [{
+                                "sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": id3_bei,
+                            }],
+                        },
+                    )
+                )
+            )
+            t_rt.start()
+            assert entered.wait(5.0), "Retry did not enter provider"
+            st_man, _ = _post_json(
+                env.port,
+                "/session/save",
+                {
+                    "session_zid": zid3, "language": "de",
+                    "deltas": [{
+                        "row_id": 0, "word_id": id3_bei, "sentence_idx": 1, "token_order": 0,
+                        "target_lemma": "bei", "column": "WordDestination", "value": "manual-override",
+                    }],
+                },
+            )
+            assert st_man == 200
+            release.set()
+            t_rt.join(timeout=10.0)
+        finally:
+            release.set()
+            env.trans_twin._translate_fn = orig_fn
+
+        w3_after = _step724_http_cold_state(db_path, zid3)[0]
+        assert next(w for w in w3_after if w["id"] == id3_bei)["word_destination"] == "manual-override", (
+            f"F20: Late Retry overwrote manual override: {w3_after}"
+        )
+        assert next(w for w in w3_after if w["id"] == id3_der)["word_destination"] == "art"
