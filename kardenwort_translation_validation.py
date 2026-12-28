@@ -64,3 +64,31 @@ def sanitize_occurrence_translations(occurrence):
         else:
             cleaned[key] = entry
     return cleaned
+
+
+def _iter_source_translation_values(translated):
+    if isinstance(translated, str):
+        return [(False, translated)]
+    if not isinstance(translated, dict):
+        return []
+    pairs = []
+    for key, val in translated.items():
+        if key == 'PADDED' and isinstance(val, dict):
+            pairs.extend((True, item) for item in val.values())
+        else:
+            pairs.append((False, val))
+    return pairs
+
+
+def is_valid_source_translation_output(translated) -> bool:
+    """Return True iff translated source output has real text and zero error sentinels (F24)."""
+    pairs = _iter_source_translation_values(translated)
+    if not pairs:
+        return False
+    has_real_text = False
+    for is_padded, val in pairs:
+        if is_stored_translation_failure(val):
+            return False
+        if not is_padded and not is_unfinished_translation(val):
+            has_real_text = True
+    return has_real_text

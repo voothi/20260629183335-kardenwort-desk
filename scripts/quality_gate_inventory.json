@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "28a34c5+20261228054456-phase2a",
-  "total_collected": 986,
+  "reviewed_revision": "131307a+20261228054456-phase2b",
+  "total_collected": 987,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -2458,6 +2458,9 @@
       "parametrize",
       "unit"
     ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag": [
+      "unit"
+    ],
     "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11": [
       "unit"
     ],
@@ -4118,6 +4121,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -5077,6 +5081,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -6148,6 +6153,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -7683,6 +7689,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -8310,6 +8317,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -9136,6 +9144,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -10093,6 +10102,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -11161,6 +11171,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",
@@ -12137,6 +12148,7 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags7]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags8]",
       "tests/unit/test_contracts_and_config_invariants.py::test_runtime_token_and_batch_merge_config_matrices[flags9]",
+      "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag",
       "tests/unit/test_contracts_and_config_invariants.py::test_save_admission_pure_contracts_d1_d2_d8_d10_d11",
       "tests/unit/test_contracts_and_config_invariants.py::test_secrets_path_resolution_cross_platform_and_precedence",
       "tests/unit/test_contracts_and_config_invariants.py::test_sentence_boundary_config_accepts_single_multi_and_both[BOTH]",

@@ -14966,7 +14966,7 @@ def test_save_admission_f18_http_both_export_routes_reject_stale_owner_and_mixed
             st_v, pay_v = _admin_json_request(fx.base_url, fx.token, "POST", route, valid_body)
             assert st_v == 200, (route, st_v, pay_v)
             assert len(importer_calls) == imp_before + idx_r
-            exported_tsv = Path(pay_v["data"]["favorites_path"])
+            exported_tsv = Path(pay_v["data"]["tsv"])
             with exported_tsv.open(encoding="utf-8-sig", newline="") as stream:
                 out_pairs = [(r["WordSource"], r["WordDestination"]) for r in csv.DictReader(stream, delimiter="\t")]
             assert out_pairs == [("neben", "pri"), ("Haus", "dom")], (route, out_pairs)

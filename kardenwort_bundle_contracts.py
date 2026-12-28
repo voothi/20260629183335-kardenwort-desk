@@ -3183,6 +3183,53 @@ def parse_word_id_aliases(delta: Mapping[str, Any]) -> Optional[int]:
     return wid if wid is not None else aid
 
 
+def _parse_nonblank_fingerprint_str(raw: Any, field_name: str) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            f"Field '{field_name}' must be a non-empty string.",
+        )
+    return raw
+
+
+def _optional_nonblank_tag_fp(body: Mapping[str, Any], field_name: str) -> Optional[str]:
+    if field_name not in body:
+        return None
+    return _parse_nonblank_fingerprint_str(body[field_name], field_name)
+
+
+def _check_tag_fp_agreement(fp: Optional[str], exp: Optional[str]) -> str:
+    if fp is not None and exp is not None and fp != exp:
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            "Conflicting 'fingerprint' and 'expected_fingerprint' values.",
+        )
+    return fp if fp is not None else str(exp)
+
+
+def parse_required_tag_fingerprint(body: Mapping[str, Any]) -> str:
+    """Validate required Tag fingerprint (with legacy expected_fingerprint alias) before save_session (F23/D16)."""
+    fp = _optional_nonblank_tag_fp(body, "fingerprint")
+    exp = _optional_nonblank_tag_fp(body, "expected_fingerprint")
+    if fp is None and exp is None:
+        raise BundleContractError("MISSING_FIELD", "Missing required payload field: 'fingerprint'")
+    return _check_tag_fp_agreement(fp, exp)
+
+
+def validate_tag_sentence_consistency(
+    top_sentence_idx: Optional[int],
+    occurrence_targets: Optional[Sequence[Mapping[str, Any]]],
+) -> None:
+    """Reject contradictory top-level sentence_idx vs occurrence_targets[*].sentence_idx (F23/D16)."""
+    if top_sentence_idx is None or not occurrence_targets:
+        return
+    if any(target.get("sentence_idx") != top_sentence_idx for target in occurrence_targets):
+        raise BundleContractError(
+            "INVALID_PAYLOAD",
+            "Contradictory top-level 'sentence_idx' and 'occurrence_targets.sentence_idx'.",
+        )
+
+
 def trim_boundary_whitespace(text: str) -> str:
     """Trim leading and trailing Unicode White_Space plus U+FEFF (D1)."""
     prev = None

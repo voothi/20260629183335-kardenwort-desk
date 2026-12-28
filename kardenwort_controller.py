@@ -70,7 +70,11 @@ from http.server import BaseHTTPRequestHandler
 from b64util import encode
 
 # Import core business logic primitives from kardenwort_desk
-from kardenwort_translation_validation import is_stored_translation_failure, is_unfinished_translation
+from kardenwort_translation_validation import (
+    is_stored_translation_failure,
+    is_unfinished_translation,
+    is_valid_source_translation_output,
+)
 from kardenwort_desk import (
     load_config,
     resolve_ui_config,
@@ -91,6 +95,8 @@ from kardenwort_desk import (
     resolve_reword_request,
     reword_descriptors,
     reword_scratch_rows,
+    align_sqlite_row_word_ids,
+    capture_sqlite_reword_owners,
     sanitize_bracketed_field,
     enrich_reword_tsv,
     checked_provider_rows,
@@ -197,11 +203,15 @@ def recovery_storage_rows(arbiter, adapter, zid, memo):
 
 def recovery_row_order(rows, headers, roles, memo):
     sentence = roles.get('sentence_index', 'SentenceSourceIndex')
+    token_col = 'TokenOrder' if 'TokenOrder' in headers else ('token_order' if 'token_order' in headers else None)
+    if sentence not in headers or token_col is None:
+        return rows
     lemma = roles.get('lemma')
     keys = reword.row_keys(rows, headers, sentence, lemma_field=lemma)
-    if not memo.get('data_rows'):
+    memo_headers = memo.get('headers') or ()
+    if not memo.get('data_rows') or sentence not in memo_headers or token_col not in memo_headers:
         return rows
-    original = reword.row_keys(memo['data_rows'], memo['headers'], sentence, lemma_field=lemma)
+    original = reword.row_keys(memo['data_rows'], memo_headers, sentence, lemma_field=lemma)
     rank = {key: index for index, key in enumerate(original)}
     return [row for key, row in sorted(zip(keys, rows), key=lambda pair: rank.get(pair[0], len(rank)))]
 
@@ -437,6 +447,8 @@ def _apply_committed_recovery_metadata(snapshot, arbiter, zid, restored, memo):
     if _recovery_worker_finished(arbiter, zid, restored):
         snapshot['is_finished'] = True
         snapshot['stage'] = 'finished'
+    if hasattr(arbiter, 'get_retext_seq'):
+        snapshot['retext_seq'] = arbiter.get_retext_seq(zid)
 
 
 def _optional_qs_client_id(qs: Mapping[str, Sequence[str]]) -> Optional[str]:
@@ -2961,8 +2973,25 @@ class EnrichmentQueue:
             resolved_paths=self.resolved_paths, storage_adapter=adapter,
             emit_controller=False, **snapshot.metadata)
 
+    @staticmethod
+    def _arbiter_retext_gate(arbiter, session_zid):
+        gate = getattr(arbiter, '_retext_commit_gate', None)
+        return gate(session_zid) if callable(gate) else nullcontext()
+
+    def _persist_progressive_sentences_guarded(
+        self, arbiter, adapter, session_zid, is_sqlite, raw, prov, req_zid, generation
+    ):
+        with self._arbiter_retext_gate(arbiter, session_zid):
+            if self._is_progressive_superseded(session_zid, generation):
+                return None, set(), None, None, True
+            if is_sqlite and isinstance(raw, dict):
+                committed, persist_err = _persist_sqlite_sentences(adapter, session_zid, raw, prov, req_zid)
+                return raw, committed, prov, persist_err, False
+            return raw, set(), prov, None, False
+
     def _translate_and_persist_sentences(self, adapter, session_zid, is_sqlite, text, sess_lang,
-                                         sess_target, text_mode, provider, req_zid, eff_trace_id, generation):
+                                         sess_target, text_mode, provider, req_zid, eff_trace_id, generation,
+                                         arbiter=None):
         try:
             raw = translate_source_text(
                 text, sess_lang, sess_target, text_mode, self.config, self.resolved_paths,
@@ -2974,14 +3003,14 @@ class EnrichmentQueue:
                 return None, set(), None, None, True
             stage_err = progressive.sentence_stage_error(text_err, provider=provider)
             partial = getattr(text_err, 'partial_dict', None)
-            return self._persist_partial_sentences(adapter, session_zid, is_sqlite, partial, provider, req_zid, stage_err)
-        if self._is_progressive_superseded(session_zid, generation):
-            return None, set(), None, None, True
+            with self._arbiter_retext_gate(arbiter, session_zid):
+                if self._is_progressive_superseded(session_zid, generation):
+                    return None, set(), None, None, True
+                return self._persist_partial_sentences(adapter, session_zid, is_sqlite, partial, provider, req_zid, stage_err)
         prov = getattr(raw, "provenance", f"live:{provider}")
-        if is_sqlite and isinstance(raw, dict):
-            committed, persist_err = _persist_sqlite_sentences(adapter, session_zid, raw, prov, req_zid)
-            return raw, committed, prov, persist_err, False
-        return raw, set(), prov, None, False
+        return self._persist_progressive_sentences_guarded(
+            arbiter, adapter, session_zid, is_sqlite, raw, prov, req_zid, generation
+        )
 
     @staticmethod
     def _persist_partial_sentences(adapter, session_zid, is_sqlite, partial, provider, req_zid, stage_err):
@@ -3007,9 +3036,26 @@ class EnrichmentQueue:
             progressive.text_provenance(db_sents, None),
         )
 
+    def _persist_tsv_sentence_stage_guarded(
+        self, arbiter, session_zid, generation, text, text_mode,
+        data_rows, col_idx, col_dest, raw, tsv_path, comments, headers,
+    ) -> Tuple[bool, Optional[Dict[str, Any]]]:
+        with self._arbiter_retext_gate(arbiter, session_zid):
+            if self._is_progressive_superseded(session_zid, generation):
+                return True, None
+            try:
+                resolve_translations(
+                    text, text_mode, data_rows, col_idx, col_dest, raw,
+                    tsv_path, comments, headers, persist=True, return_single=False,
+                )
+            except Exception as exc:
+                err = progressive.sentence_stage_error(exc, provider='storage', code='ERR_SENTENCE_PERSISTENCE_FAILED')
+                return False, err
+        return False, None
+
     def _materialize_sentence_stage(self, adapter, session_zid, is_sqlite, raw, committed_indices,
                                     fallback_prov, text, text_mode, data_rows, col_idx, col_dest,
-                                    tsv_path, comments, headers):
+                                    tsv_path, comments, headers, arbiter=None, generation=None):
         if is_sqlite:
             sentences, committed_map, committed_prov = self._read_committed_sqlite_sentences(
                 adapter, session_zid, raw, committed_indices, fallback_prov
@@ -3022,14 +3068,12 @@ class EnrichmentQueue:
             return sentences, committed_map, committed_prov, html_out, None
         if raw is None:
             return [], {}, None, "", None
-        try:
-            resolve_translations(
-                text, text_mode, data_rows, col_idx, col_dest, raw,
-                tsv_path, comments, headers, persist=True, return_single=False,
-            )
-        except Exception as exc:
-            err = progressive.sentence_stage_error(exc, provider='storage', code='ERR_SENTENCE_PERSISTENCE_FAILED')
-            return [], {}, None, "", err
+        superseded, persist_err = self._persist_tsv_sentence_stage_guarded(
+            arbiter, session_zid, generation, text, text_mode,
+            data_rows, col_idx, col_dest, raw, tsv_path, comments, headers,
+        )
+        if superseded or persist_err is not None:
+            return [], {}, None, "", persist_err
         entries = progressive.sentence_entries(raw)
         sentences = [{"sentence_index": i, "sentence_source": "", "sentence_destination": v.strip()} for _, i, v in entries]
         html_out = format_translated_html(raw, text_mode=text_mode, text=text, config=self.config)
@@ -3065,6 +3109,8 @@ class EnrichmentQueue:
             structured_rows, new_fp, translated_html, sentences_list, stage_err,
             provider=pub_provider, provenance=committed_prov,
         )
+        if hasattr(arbiter, 'get_retext_seq'):
+            event['retext_seq'] = arbiter.get_retext_seq(session_zid)
         safe_write_update_js(
             tsv_path, sorted_rows, headers, role_fields, stage="translated_text", status=event["status"],
             error=stage_err, zid=session_zid, trace_id=eff_trace_id, translated_text=translated_html,
@@ -3086,13 +3132,14 @@ class EnrichmentQueue:
         })
         raw, committed_indices, fallback_prov, stage_err, superseded = self._translate_and_persist_sentences(
             adapter, session_zid, is_sqlite, text, sess_lang, sess_target, text_mode,
-            main_text_provider, req_zid, eff_trace_id, generation,
+            main_text_provider, req_zid, eff_trace_id, generation, arbiter=arbiter,
         )
         if superseded:
             return None, None, True
         sentences_list, committed_map, committed_prov, translated_html, mat_err = self._materialize_sentence_stage(
             adapter, session_zid, is_sqlite, raw, committed_indices, fallback_prov,
             text, text_mode, data_rows, col_idx, col_dest, tsv_path, comments, headers,
+            arbiter=arbiter, generation=generation,
         )
         stage_err = progressive.combine_worker_errors(stage_err, mat_err)
         eff_tp_name = str(committed_prov)[5:].strip().lower() if committed_prov and str(committed_prov).startswith("live:") else main_text_provider
@@ -3855,6 +3902,9 @@ class SessionArbiter:
         self._active_session_ops: Dict[str, int] = {}
         self._session_io_gates: Dict[str, List[Any]] = {}
         self._save_order_gates: Dict[str, List[Any]] = {}
+        self._retext_commit_gates: Dict[str, List[Any]] = {}
+        self._retext_admission_seqs: Dict[str, int] = {}
+        self._retext_committed_seqs: Dict[str, int] = {}
         self._client_save_seqs: Dict[Tuple[str, str], int] = {}
         self._client_in_flight_saves: Dict[Tuple[str, str], Set[int]] = {}
         self._field_write_chains: Dict[Tuple[str, Any], Tuple[str, int, Set[Any], Any]] = {}
@@ -3905,7 +3955,11 @@ class SessionArbiter:
     def _is_session_active_locked(self, session_zid: str, active_progressive: set) -> bool:
         if session_zid in active_progressive:
             return True
-        if self._active_session_ops.get(session_zid, 0) > 0 or session_zid in self._session_io_gates:
+        if (
+            self._active_session_ops.get(session_zid, 0) > 0
+            or session_zid in self._session_io_gates
+            or session_zid in self._retext_commit_gates
+        ):
             return True
         return EventDispatcher.get_instance().has_subscribers(session_zid)
 
@@ -3933,11 +3987,19 @@ class SessionArbiter:
             for _, zid in idle_entries[:excess]:
                 self._evict_session_locked(zid)
         rev_limit = max(self._session_cache_max * 4, 256)
-        pinned = set(self.sessions) | active_progressive | set(self._active_session_ops) | set(self._session_io_gates)
+        pinned = (
+            set(self.sessions) | active_progressive | set(self._active_session_ops)
+            | set(self._session_io_gates) | set(self._retext_commit_gates)
+        )
         if len(self._session_revisions) > rev_limit:
             stale_revs = [z for z in list(self._session_revisions) if z not in pinned]
             for z in stale_revs[:len(self._session_revisions) - rev_limit]:
                 self._session_revisions.pop(z, None)
+        if len(self._retext_admission_seqs) > rev_limit:
+            stale_rt = [z for z in list(self._retext_admission_seqs) if z not in pinned]
+            for z in stale_rt[:len(self._retext_admission_seqs) - rev_limit]:
+                self._retext_admission_seqs.pop(z, None)
+                self._retext_committed_seqs.pop(z, None)
         self._prune_save_ordering_locked(pinned)
 
     def _clear_session_save_ordering_locked(self, session_zid: str) -> None:
@@ -4570,18 +4632,99 @@ class SessionArbiter:
         fresh_headers, fresh_rows = reword.restored_manifest_rows(fresh)
         return list(fresh_headers), [list(r) for r in fresh_rows], fresh
 
+    @contextmanager
+    def _retext_commit_gate(self, session_zid: str):
+        with self._lock:
+            entry = self._retext_commit_gates.get(session_zid)
+            if entry is None:
+                entry = [threading.Lock(), 0]
+                self._retext_commit_gates[session_zid] = entry
+            entry[1] += 1
+            gate_lock = entry[0]
+        gate_lock.acquire()
+        try:
+            yield
+        finally:
+            gate_lock.release()
+            with self._lock:
+                cur = self._retext_commit_gates.get(session_zid)
+                if cur is not None and cur[0] is gate_lock:
+                    cur[1] -= 1
+                    if cur[1] <= 0:
+                        del self._retext_commit_gates[session_zid]
+
+    def get_retext_seq(self, session_zid: str) -> int:
+        with self._lock:
+            return int(self._retext_committed_seqs.get(session_zid, 0))
+
+    def _admit_retext_request(self, session_zid: str) -> int:
+        with self.enrichment_queue._lock:
+            self.enrichment_queue._progressive_generations[session_zid] = (
+                self.enrichment_queue._progressive_generations.get(session_zid, 0) + 1
+            )
+            self.enrichment_queue._prune_generations_locked()
+            with self._lock:
+                seq = self._retext_admission_seqs.get(session_zid, 0) + 1
+                self._retext_admission_seqs[session_zid] = seq
+                return seq
+
+    def _is_retext_superseded(self, session_zid: str, admitted_seq: int) -> bool:
+        with self._lock:
+            return self._retext_admission_seqs.get(session_zid, 0) != admitted_seq
+
+    def _record_committed_retext_seq(self, session_zid: str, admitted_seq: int) -> None:
+        with self._lock:
+            if admitted_seq > self._retext_committed_seqs.get(session_zid, 0):
+                self._retext_committed_seqs[session_zid] = admitted_seq
+
+    def _retext_superseded_payload(
+        self, session_zid: str, admitted_seq: int, request_id: Optional[str],
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            'status': 'skipped',
+            'reason': 'superseded',
+            'message': 'Re-text superseded by a newer admitted request',
+            'session_zid': session_zid,
+            'retext_seq': self.get_retext_seq(session_zid),
+            'admitted_retext_seq': admitted_seq,
+        }
+        if request_id is not None:
+            payload['retext_request_id'] = request_id
+        return payload
+
+    def _load_retext_rows_checked(self, adapter, path, session_zid):
+        try:
+            return adapter.load_tsv_rows(path)
+        except StructuredError as exc:
+            if adapter.backend_name == 'sqlite' and exc.error_code in (ErrorCode.NOT_FOUND, ErrorCode.ROW_STALE):
+                self.evict_session_cache(session_zid)
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' was deleted or trashed") from exc
+            raise
+
+    def _persist_retext_sqlite_checked(self, adapter, session_zid, main, padded, provenance, req_zid, headers, rows):
+        try:
+            adapter.persist_retext(session_zid, main, padded, provenance=provenance, zid=req_zid)
+        except StructuredError as exc:
+            if exc.error_code in (ErrorCode.NOT_FOUND, ErrorCode.ROW_STALE):
+                self.evict_session_cache(session_zid)
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' was deleted or trashed") from exc
+            raise
+        fresh_headers, fresh_rows, _ = self._refresh_sqlite_restored_rows(adapter, session_zid, headers, rows)
+        return fresh_headers, fresh_rows
+
     def _persist_retext_rows(self, adapter, path, session_zid, memo, main, padded, provenance, req_zid):
         from kardenwort_alignment import patch_translation_rows
         with self._tsv_or_noop_gate(adapter, session_zid), adapter.file_lock(path):
-            comments, headers, rows = adapter.load_tsv_rows(path)
+            comments, headers, rows = self._load_retext_rows_checked(adapter, path, session_zid)
             roles = memo.get('role_fields') or get_role_fields(_load_controller_mapping(self.resolved_paths['anki_mapping_file']), headers)
             try:
                 rows = patch_translation_rows(rows, headers, roles, main, padded)
             except ValueError as exc:
                 raise StructuredError(ErrorCode.INVALID_STATE, str(exc)) from exc
             if adapter.backend_name == 'sqlite':
-                adapter.persist_retext(session_zid, main, padded, provenance=provenance, zid=req_zid)
-                headers, rows, _ = self._refresh_sqlite_restored_rows(adapter, session_zid, headers, rows)
+                headers, rows = self._persist_retext_sqlite_checked(
+                    adapter, session_zid, main, padded, provenance, req_zid, headers, rows
+                )
             else:
                 adapter.save_tsv_rows_safely(path, comments, headers, rows)
         return comments, headers, rows, roles
@@ -4670,19 +4813,23 @@ class SessionArbiter:
         return recovered
 
     def _retext_providers(self):
-        providers, _ = resolve_provider_chain(self.config, task_type='text')
+        providers, strategy = resolve_provider_chain(self.config, task_type='text')
         preferred = self.config.get(SEC_PIPELINE, 'text_reprocess_provider', fallback='').strip().lower()
-        if preferred:
-            return [preferred] + [provider for provider in providers if provider != preferred]
-        return providers
+        ordered = ([preferred] + [p for p in providers if p != preferred]) if preferred else list(providers)
+        if not ordered:
+            return ['google']
+        if strategy in ('strict', 'offline_fallback'):
+            return ordered[:1]
+        return ordered
 
     def _translate_retext(self, text, language, target, mode, req_zid):
         last_error = None
         for provider in self._retext_providers():
             try:
                 translated = translate_source_text(text, language, target, mode, self.config, self.resolved_paths, provider, zid=req_zid)
-                if translated:
+                if is_valid_source_translation_output(translated):
                     return translated, provider
+                last_error = ValueError(f"Retext provider '{provider}' returned empty or error-sentinel output")
             except Exception as exc:
                 logger.warning("Retext provider '%s' failed", provider)
                 last_error = exc
@@ -4699,6 +4846,43 @@ class SessionArbiter:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         return main, padded
 
+    def _commit_and_publish_admitted_retext(
+        self, adapter, session_zid, admitted_seq, raw, main, padded, provenance,
+        req_zid, path, provider, translated, language, request_id,
+    ):
+        with self._retext_commit_gate(session_zid):
+            if adapter.backend_name == 'sqlite' and not _sqlite_session_active(adapter, session_zid):
+                self.evict_session_cache(session_zid)
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Session '{session_zid}' was deleted or trashed")
+            if adapter.backend_name != 'sqlite' and not Path(path).exists():
+                self.evict_session_cache(session_zid)
+                raise StructuredError(ErrorCode.NOT_FOUND, f"Working TSV for session '{session_zid}' was deleted")
+            if self._is_retext_superseded(session_zid, admitted_seq):
+                return self._retext_superseded_payload(session_zid, admitted_seq, request_id)
+            result = self._persist_retext_updates(
+                session_zid, raw, provenance, req_zid, path, provider, translated, main, padded
+            )
+            self._record_committed_retext_seq(session_zid, admitted_seq)
+            result['retext_seq'] = admitted_seq
+            if request_id is not None:
+                result['retext_request_id'] = request_id
+            return self._publish_retext_result(result, main, language)
+
+    def _execute_admitted_retext(
+        self, adapter, session_zid, path, text, language, target, mode, records, req_zid, request_id,
+    ):
+        admitted_seq = self._admit_retext_request(session_zid)
+        with self._active_session_op(session_zid):
+            raw, provider = self._translate_retext(text, language, target, mode, req_zid)
+            main, padded = self._align_retext(raw, records)
+            provenance = getattr(raw, 'provenance', None) or f'live:{provider}'
+            provider = provenance.removeprefix('live:')
+            translated = format_translated_html(raw, text_mode=mode, text=text, config=self.config)
+            return self._commit_and_publish_admitted_retext(
+                adapter, session_zid, admitted_seq, raw, main, padded, provenance,
+                req_zid, path, provider, translated, language, request_id,
+            )
+
     @operation_preferences
     def retext_session(self, session_zid, language=None, text_mode='single', zid=None, request_id=None):
         session_zid = _validate_http_session_zid(session_zid, field_name="session_zid")
@@ -4712,15 +4896,9 @@ class SessionArbiter:
         path = self._retext_path(adapter, session_zid, memo)
         text = self._read_retext_source(adapter, session_zid, memo, path, records)
         mode = 'multi' if records else text_mode
-        raw, provider = self._translate_retext(text, language, target, mode, req_zid)
-        main, padded = self._align_retext(raw, records)
-        provenance = getattr(raw, 'provenance', None) or f'live:{provider}'
-        provider = provenance.removeprefix('live:')
-        translated = format_translated_html(raw, text_mode=mode, text=text, config=self.config)
-        result = self._persist_retext_updates(session_zid, raw, provenance, req_zid, path, provider, translated, main, padded)
-        if request_id is not None:
-            result['retext_request_id'] = request_id
-        return self._publish_retext_result(result, main, language)
+        return self._execute_admitted_retext(
+            adapter, session_zid, path, text, language, target, mode, records, req_zid, request_id
+        )
 
     def _publish_retext_result(self, result, sentences, language):
         rows = sort_session_data_rows(result['data_rows'], result['headers'], language, self.config, self.resolved_paths, role_fields=result['role_fields'])
@@ -4728,11 +4906,13 @@ class SessionArbiter:
         payload.update(sentences=sentences, active_provider=result['active_text_provider'], rows=format_update_rows_dict(rows, result['headers'], result['role_fields']))
         if 'retext_request_id' in result:
             payload['retext_request_id'] = result['retext_request_id']
+        if 'retext_seq' in result:
+            payload['retext_seq'] = result['retext_seq']
         try:
             safe_write_update_js(result['tsv_path'], rows, result['headers'], result['role_fields'], stage='finished', status='success', source_text='', translated_text=result['translated_text'], sentences=sentences, zid=result['session_zid'], config=self.config, resolved_paths=self.resolved_paths, emit_controller=False, retext_request_id=result.get("retext_request_id"))
             self.emit_event(result['session_zid'], dict(payload, type='update', stage='translated_text'))
         except Exception as exc:
-            raise StructuredError(ErrorCode.DESK_FAILED, 'Re-text committed; update delivery failed', details={'committed': True, 'retext_request_id': result.get('retext_request_id'), 'session_zid': result['session_zid'], 'fingerprint': result['fingerprint'], 'recovery_url': f"/session/status?zid={result['session_zid']}&committed=1"}) from exc
+            raise StructuredError(ErrorCode.DESK_FAILED, 'Re-text committed; update delivery failed', details={'committed': True, 'retext_request_id': result.get('retext_request_id'), 'retext_seq': result.get('retext_seq'), 'session_zid': result['session_zid'], 'fingerprint': result['fingerprint'], 'recovery_url': f"/session/status?zid={result['session_zid']}&committed=1"}) from exc
         return payload
 
     @staticmethod
@@ -5271,9 +5451,11 @@ class SessionArbiter:
             sql_rows, sql_headers, sql_lang, self.config, self.resolved_paths, role_fields=sql_roles,
         )
         sql_source = restored.get('source_text', '')
+        sql_row_word_ids = align_sqlite_row_word_ids(sql_rows, sql_headers, sql_roles, restored.get('words') or [])
         sql_selection = resolve_reword_request(
             sql_rows, sql_headers, sql_roles, sql_source, self.config,
             targets=reword_descriptors(selection), visual_indices=list(selection.visuals),
+            row_word_ids=sql_row_word_ids,
         )
         scratch = reword_scratch_rows(sql_rows, sql_headers, sql_roles, sql_selection, sql_source)
         batch = _enrichment_core.canonical_batch(scratch, sql_headers, sql_selection)
@@ -5412,6 +5594,23 @@ class SessionArbiter:
         lemma_col = role_fields.get('lemma')
         return headers.index(lemma_col) if lemma_col and lemma_col in headers else -1
 
+    def _align_sqlite_reword_state(
+        self, storage_adapter, session_zid: str, data_rows, headers, role_fields, mapping, lang: str,
+    ):
+        restored = storage_adapter.restore_session(session_zid)
+        restored_words = restored.get('words') or []
+        row_word_ids = align_sqlite_row_word_ids(data_rows, headers, role_fields, restored_words)
+        if len(data_rows) != len(restored_words) or any(wid is None for wid in row_word_ids):
+            fresh_headers, fresh_rows = reword.restored_manifest_rows(restored)
+            headers = list(fresh_headers)
+            role_fields = get_role_fields(mapping, headers)
+            data_rows = sort_session_data_rows(
+                [list(r) for r in fresh_rows], headers, lang,
+                self.config, self.resolved_paths, role_fields=role_fields,
+            )
+            row_word_ids = align_sqlite_row_word_ids(data_rows, headers, role_fields, restored_words)
+        return restored, data_rows, headers, role_fields, row_word_ids
+
     @operation_preferences
     def reword_session(
         self,
@@ -5493,19 +5692,26 @@ class SessionArbiter:
             if session_zid in self.sessions:
                 existing_row_provs = dict(self.sessions[session_zid].get("row_provenances", {}))
                 source_text = self.sessions[session_zid].get('text', '')
+        row_word_ids = None
+        restored_words = []
         if is_sqlite:
-            restored = storage_adapter.restore_session(session_zid)
+            restored, data_rows, headers, role_fields, row_word_ids = self._align_sqlite_reword_state(
+                storage_adapter, session_zid, data_rows, headers, role_fields, mapping, lang,
+            )
+            col_lemma = self._reword_lemma_col(headers, role_fields)
             reject_undetermined_language(
                 restored.get('source_language') or (restored.get('session') or {}).get('source_language'),
                 context="reword",
             )
             source_text = restored.get('source_text', '')
+            restored_words = restored.get('words') or []
         try:
             selection = resolve_reword_request(data_rows, headers, role_fields, source_text, self.config,
                 targets=target_coordinates, selected_rows=selected_rows, token_orders=token_orders,
-                visual_indices=visual_indices)
+                visual_indices=visual_indices, row_word_ids=row_word_ids)
         except ValueError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
+        expected_owners = capture_sqlite_reword_owners(selection, restored_words) if is_sqlite else {}
         skipped = _reword_skip(provider, selection, data_rows, col_lemma)
         if skipped:
             reason, message = skipped
@@ -5634,22 +5840,50 @@ class SessionArbiter:
                                 existing_row_provs[r_idx] = translated_provenances[lemma]
                                 existing_row_provs[str(r_idx)] = translated_provenances[lemma]
                             if is_sqlite:
-                                commit_reword_sqlite(storage_adapter, session_zid, changes, selection,
-                                    role_fields, data_rows, headers, source_text, self.config, req_zid)
+                                surviving_ids: List[int] = []
+                                commit_reword_sqlite(
+                                    storage_adapter, session_zid, changes, selection,
+                                    role_fields, data_rows, headers, source_text, self.config, req_zid,
+                                    expected_owners=expected_owners, surviving_ids_out=surviving_ids,
+                                )
+                                if expected_owners and not surviving_ids:
+                                    self._publish_revision_guarded_cache(
+                                        storage_adapter, session_zid, base_rev, headers, data_rows,
+                                        _session_fingerprint(storage_adapter, session_zid, data_rows, headers, role_fields),
+                                        role_fields,
+                                    )
+                                    raise StructuredError(
+                                        ErrorCode.ROW_STALE,
+                                        "Re-word target owner changed while translation was in progress",
+                                    )
                             else:
                                 commit_reword_tsv(tsv_path, changes, role_fields)
                             _, output_headers, output_rows = storage_adapter.load_tsv_rows(tsv_path)
                             headers, data_rows, surviving_rows, surviving_keys = self._reconcile_post_commit_reword_rows(
                                 data_rows, headers, output_rows, output_headers, role_fields, selection, is_sqlite,
                             )
+                            if is_sqlite and expected_owners:
+                                surviving_id_set = set(surviving_ids)
+                                surviving_rows = [
+                                    r_i for r_i in surviving_rows
+                                    if expected_owners.get(surviving_keys[r_i], {}).get("id") in surviving_id_set
+                                ]
+                                surviving_keys = {r_i: surviving_keys[r_i] for r_i in surviving_rows}
                             col_lemma = self._reword_lemma_col(headers, role_fields)
                             selected_row_indices = set(surviving_rows)
                             selected_keys = surviving_keys
                             affected_count = len(surviving_rows)
 
                             if is_master_overview:
-                                self.propagate_translations_to_siblings(translated_map, exclude_session_zid=session_zid,
-                                    language=lang, lemma_provenances=translated_provenances)
+                                prop_lemmas = {
+                                    data_rows[r_i][col_lemma].strip()
+                                    for r_i in surviving_rows
+                                    if col_lemma != -1 and r_i < len(data_rows) and len(data_rows[r_i]) > col_lemma
+                                } if is_sqlite else set(translated_map.keys())
+                                filtered_tmap = {k: v for k, v in translated_map.items() if k in prop_lemmas}
+                                if filtered_tmap:
+                                    self.propagate_translations_to_siblings(filtered_tmap, exclude_session_zid=session_zid,
+                                        language=lang, lemma_provenances=translated_provenances)
                 except StructuredError:
                     raise
                 except Exception as e:
@@ -5683,7 +5917,16 @@ class SessionArbiter:
                                             while len(row) <= col_idx:
                                                 row.append("")
                                             row[col_idx] = val
-                                            class_updates.append({"token_order": t_ord_val, "sentence_index": sent_val, "target_lemma": lemma_val, "field": role_fields[name], "value": val})
+                                            upd_entry = {
+                                                "token_order": t_ord_val,
+                                                "sentence_index": sent_val,
+                                                "target_lemma": lemma_val,
+                                                "field": role_fields[name],
+                                                "value": val,
+                                            }
+                                            if is_sqlite and selected_keys[r_idx] in expected_owners:
+                                                upd_entry["id"] = expected_owners[selected_keys[r_idx]]["id"]
+                                            class_updates.append(upd_entry)
 
                             if is_sqlite:
                                 if class_updates:
@@ -5974,14 +6217,74 @@ class SessionArbiter:
         return (main, padded, provenance), html
 
     @staticmethod
-    def _commit_sqlite_retry(adapter, session_zid, updates, text_plan, req_zid):
+    def _filter_verified_sqlite_retry_updates(words, updates):
+        words_by_id = {
+            int(w['id']): w
+            for w in words
+            if isinstance(w, dict) and type(w.get('id')) is int and w['id'] >= 1
+        }
+        verified = []
+        committed_rows = []
+        committed_lemmas = set()
+        stale_skipped = 0
+        for item in updates:
+            wid = item.get('id')
+            if wid is not None:
+                cur = words_by_id.get(wid)
+                cur_dest = '' if (cur is None or cur.get('word_destination') is None) else str(cur.get('word_destination'))
+                owner_ok = (
+                    cur is not None
+                    and (int(cur['sentence_index']), int(cur['token_order'])) == (item['sentence_index'], item['token_order'])
+                    and bundle_contracts.normalize_lemma_key(cur.get('lemma')) == item['expected_lemma']
+                    and cur_dest == item['expected_dest']
+                )
+                if not owner_ok:
+                    stale_skipped += 1
+                    continue
+                verified.append({
+                    'id': wid,
+                    'sentence_index': item['sentence_index'],
+                    'token_order': item['token_order'],
+                    'updates': item['updates'],
+                })
+            else:
+                verified.append(item)
+            if 'row_idx' in item:
+                committed_rows.append(item['row_idx'])
+            if item.get('target_lemma'):
+                committed_lemmas.add(item['target_lemma'])
+        return verified, committed_rows, committed_lemmas, stale_skipped
+
+    @classmethod
+    def _resolve_sqlite_retry_updates_in_tx(cls, conn, session_zid, updates):
+        if not updates:
+            return [], [], set(), 0
+        if not any(u.get('id') is not None for u in updates):
+            rows_idx = [u['row_idx'] for u in updates if 'row_idx' in u]
+            lemmas = {u['target_lemma'] for u in updates if u.get('target_lemma')}
+            return updates, rows_idx, lemmas, 0
+        cur_words = [
+            dict(row) for row in conn.execute(
+                'SELECT id, sentence_index, token_order, lemma, word_destination FROM words WHERE session_zid = ?',
+                (session_zid,),
+            ).fetchall()
+        ]
+        return cls._filter_verified_sqlite_retry_updates(cur_words, updates)
+
+    @classmethod
+    def _commit_sqlite_retry(cls, adapter, session_zid, updates, text_plan, req_zid):
         if not updates and not text_plan:
-            return
+            return [], set(), 0
         with adapter.db.transaction(zid=req_zid) as conn:
-            adapter.db.batch_update_words(session_zid, updates, zid=req_zid, connection=conn)
+            verified, committed_rows, committed_lemmas, stale_skipped = cls._resolve_sqlite_retry_updates_in_tx(
+                conn, session_zid, updates
+            )
+            if verified:
+                adapter.db.batch_update_words(session_zid, verified, zid=req_zid, connection=conn)
             if text_plan:
                 main, padded, provenance = text_plan
                 adapter.persist_retext(session_zid, main, padded, provenance, req_zid, connection=conn)
+        return committed_rows, committed_lemmas, stale_skipped
 
     def _merge_retry_sentences_tsv_locked(
         self, storage_adapter, session_zid: str, tsv_path, source_raw_text: str, text_mode: str,
@@ -6084,8 +6387,15 @@ class SessionArbiter:
         if col_lemma == -1:
             raise StructuredError(ErrorCode.DESK_FAILED, f"Lemma column not found for session {session_zid}")
 
+        retry_owners: Dict[Any, Dict[str, Any]] = {}
         if is_sqlite:
-            source = storage_adapter.restore_session(session_zid).get('source_text', '')
+            restored, data_rows, headers, role_fields, row_word_ids = self._align_sqlite_reword_state(
+                storage_adapter, session_zid, data_rows, headers, role_fields, mapping, lang,
+            )
+            col_lemma = headers.index(role_fields['lemma']) if 'lemma' in role_fields and role_fields['lemma'] in headers else (headers.index('WordSource') if 'WordSource' in headers else -1)
+            col_word_dest = headers.index(role_fields['word_translation']) if 'word_translation' in role_fields and role_fields['word_translation'] in headers else (headers.index('WordDestination') if 'WordDestination' in headers else -1)
+            col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
+            source = restored.get('source_text', '')
             selected = row_ids
             if row_ids is None and token_orders is None and target_coordinates is None:
                 selected = [index for index, row in enumerate(data_rows)
@@ -6094,12 +6404,19 @@ class SessionArbiter:
                             )]
             try:
                 selection = resolve_reword_request(data_rows, headers, role_fields, source, self.config,
-                    targets=target_coordinates, selected_rows=selected, token_orders=token_orders)
+                    targets=target_coordinates, selected_rows=selected, token_orders=token_orders,
+                    row_word_ids=row_word_ids)
             except ValueError as exc:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
             target_indices = list(selection.rows)
             selected_keys = dict(zip(selection.rows, selection.keys))
+            retry_owners = capture_sqlite_reword_owners(selection, restored.get('words') or [])
         else:
+            if target_coordinates is not None:
+                try:
+                    reword._validate_target_word_ids_absent(reword.descriptors(target_coordinates))
+                except reword.InvalidRewordTarget as exc:
+                    raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
             target_indices = []
             if token_orders is not None:
                 token_orders_set = {str(to).strip() for to in token_orders if to is not None and str(to).strip() != ""}
@@ -6178,12 +6495,19 @@ class SessionArbiter:
                                 row.append("")
                             row[col_word_dest] = t_val
                             if is_sqlite:
-                                updates.append(dict(
+                                owner_snap = retry_owners.get(selected_keys[row_idx])
+                                upd_item: Dict[str, Any] = dict(
                                     sentence_index=selected_keys[row_idx][0],
                                     token_order=selected_keys[row_idx][1],
                                     target_lemma=l_val,
+                                    row_idx=row_idx,
                                     updates=dict(word_destination=t_val, word_provenance=fast_prov),
-                                ))
+                                )
+                                if owner_snap is not None:
+                                    upd_item["id"] = owner_snap["id"]
+                                    upd_item["expected_lemma"] = owner_snap["lemma_key"]
+                                    upd_item["expected_dest"] = owner_snap["fields"]["word_destination"]
+                                updates.append(upd_item)
 
             if not is_sqlite:
                 comments, headers, data_rows = self._merge_retry_tsv_locked(
@@ -6246,13 +6570,39 @@ class SessionArbiter:
                         raise StructuredError(ErrorCode.DESK_FAILED, f'Sentence translation retry failed: {text_err}') from text_err
                     logger.warning(f"Sentence translation retry failed: {text_err}")
 
+        committed_retry_indices = list(target_indices)
+        committed_retry_lemmas = set(translated_map.keys())
+        stale_retry_skipped = 0
         if is_sqlite:
-            self._commit_sqlite_retry(storage_adapter, session_zid, updates, retry_text_plan, req_zid)
+            committed_retry_indices, committed_retry_lemmas, stale_retry_skipped = self._commit_sqlite_retry(
+                storage_adapter, session_zid, updates, retry_text_plan, req_zid
+            )
 
+        fresh_restored = None
+        if is_sqlite and (updates or retry_text_plan):
+            headers, data_rows, fresh_restored = self._refresh_sqlite_restored_rows(
+                storage_adapter, session_zid, headers, data_rows,
+            )
+            col_token_order = headers.index("TokenOrder") if "TokenOrder" in headers else -1
+
+        if is_sqlite and updates and not committed_retry_indices and stale_retry_skipped > 0 and not retry_text_plan:
+            reconciled_fp = _session_fingerprint(
+                storage_adapter, session_zid, data_rows, headers, role_fields, restored=fresh_restored,
+            )
+            self._publish_revision_guarded_cache(
+                storage_adapter, session_zid, base_rev, headers, data_rows, reconciled_fp, role_fields,
+                tsv_path=None, extra_fields={"role_fields": dict(role_fields)},
+            )
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                "Retry target changed while recovery was in progress",
+            )
+
+        effective_target_indices = committed_retry_indices if (is_sqlite and updates) else target_indices
         retried_row_provenances = {}
         if fast_prov:
             allow_alias = progressive._row_token_aliases_safe(data_rows, col_token_order)
-            for row_idx in target_indices:
+            for row_idx in effective_target_indices:
                 if 0 <= row_idx < len(data_rows):
                     progressive._record_row_provenance(
                         data_rows[row_idx], row_idx, col_token_order, fast_prov,
@@ -6266,21 +6616,21 @@ class SessionArbiter:
                 storage_adapter.db.get_sentences_by_session(session_zid)
             )
 
-        fresh_restored = None
-        if is_sqlite and retry_text_plan:
-            headers, data_rows, fresh_restored = self._refresh_sqlite_restored_rows(
-                storage_adapter, session_zid, headers, data_rows,
-            )
-
         new_fp = _session_fingerprint(
             storage_adapter, session_zid, data_rows, headers, role_fields, restored=fresh_restored,
         )
-        if is_sqlite and translated_map:
-            sib_provs = {lemma: fast_prov for lemma in translated_map} if fast_prov else None
+        committed_translated_map = (
+            {k: v for k, v in translated_map.items() if k in committed_retry_lemmas}
+            if (is_sqlite and updates)
+            else translated_map
+        )
+        if is_sqlite and committed_translated_map:
+            sib_provs = {lemma: fast_prov for lemma in committed_translated_map} if fast_prov else None
             with committed_delivery(session_zid, new_fp):
                 self.propagate_translations_to_siblings(
-                    translated_map, exclude_session_zid=session_zid, language=lang, lemma_provenances=sib_provs,
+                    committed_translated_map, exclude_session_zid=session_zid, language=lang, lemma_provenances=sib_provs,
                 )
+        target_indices = effective_target_indices
         retry_extra_fields: Dict[str, Any] = {"role_fields": dict(role_fields)}
         if translated_text_res is not None:
             retry_extra_fields["translated_text"] = translated_text_res
@@ -6575,6 +6925,12 @@ def _parse_tag_occurrence_target(entry: Any) -> Dict[str, Any]:
     lemma = _optional_target_lemma(entry.get("target_lemma"))
     if lemma is not None:
         target["target_lemma"] = lemma
+    try:
+        wid = bundle_contracts.parse_word_id_aliases(entry)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
+    if wid is not None:
+        target["word_id"] = wid
     return target
 
 
@@ -6587,7 +6943,12 @@ def _parse_tag_occurrence_targets(raw_targets: Any) -> Optional[List[Dict[str, A
     seen = set()
     for entry in raw_targets:
         target = _parse_tag_occurrence_target(entry)
-        key = (target["sentence_idx"], target["token_order"], target.get("target_lemma", ""))
+        key = (
+            target["sentence_idx"],
+            target["token_order"],
+            target.get("target_lemma", ""),
+            target.get("word_id"),
+        )
         if key not in seen:
             seen.add(key)
             targets.append(target)
@@ -6622,8 +6983,53 @@ def _build_tag_deltas(
         }
         if "target_lemma" in target:
             delta["target_lemma"] = target["target_lemma"]
+        if "word_id" in target:
+            delta["word_id"] = target["word_id"]
         deltas.append(delta)
     return deltas
+
+
+def _parse_tag_fingerprint_strict(body: Dict[str, Any]) -> str:
+    try:
+        return bundle_contracts.parse_required_tag_fingerprint(body)
+    except bundle_contracts.BundleContractError as exc:
+        code = ErrorCode.MISSING_FIELD if exc.error_code == "MISSING_FIELD" else ErrorCode.INVALID_PAYLOAD
+        raise StructuredError(code, exc.message) from exc
+
+
+def _parse_api_tag_request(body: Dict[str, Any]) -> Dict[str, Any]:
+    for req_field in ('session_zid', 'language', 'row_id', 'status'):
+        if req_field not in body:
+            raise StructuredError(ErrorCode.MISSING_FIELD, f"Missing required payload field: '{req_field}'")
+    fingerprint_val = _parse_tag_fingerprint_strict(body)
+    tag_status = _parse_strict_bool(body["status"], "status")
+    row_id_val = _parse_strict_int(body["row_id"], "row_id", min_value=0)
+    token_order_val = (
+        _parse_strict_int(body["token_order"], "token_order", min_value=0)
+        if "token_order" in body and body["token_order"] is not None
+        else row_id_val
+    )
+    occurrence_targets = _parse_tag_occurrence_targets(body.get("occurrence_targets"))
+    session_zid_val, lang_val = _parse_tag_identity(body)
+    top_sentence_idx = (
+        _parse_strict_int(body["sentence_idx"], "sentence_idx", min_value=1)
+        if "sentence_idx" in body and body["sentence_idx"] is not None
+        else None
+    )
+    try:
+        bundle_contracts.validate_tag_sentence_consistency(top_sentence_idx, occurrence_targets)
+    except bundle_contracts.BundleContractError as exc:
+        raise StructuredError(ErrorCode.INVALID_PAYLOAD, exc.message) from exc
+    return {
+        "session_zid": session_zid_val,
+        "language": lang_val,
+        "fingerprint": fingerprint_val,
+        "tag_status": tag_status,
+        "row_id": row_id_val,
+        "token_order": token_order_val,
+        "occurrence_targets": occurrence_targets,
+        "top_sentence_idx": top_sentence_idx,
+    }
 
 
 def _sync_request_language(req_cfg, shared_cfg, lang_res):
@@ -8498,6 +8904,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                             })
                 safe_sess["sentences"] = s_list
 
+            safe_sess["retext_seq"] = (
+                self.server.arbiter.get_retext_seq(zid)
+                if hasattr(self.server, 'arbiter') and hasattr(self.server.arbiter, 'get_retext_seq')
+                else 0
+            )
             _attach_work_evidence(safe_sess, self.server.arbiter, zid)
             self._send_json(200, safe_sess)
             return
@@ -8726,6 +9137,11 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             "textProvenance": eff_text_prov,
             "translatedText": translated_html,
             "sentences": sentences_list,
+            "retext_seq": (
+                self.server.arbiter.get_retext_seq(zid)
+                if hasattr(self.server, 'arbiter') and hasattr(self.server.arbiter, 'get_retext_seq')
+                else 0
+            ),
         }
         _attach_work_evidence(status_payload, self.server.arbiter, zid, restored)
         self._send_json(200, status_payload)
@@ -9437,64 +9853,58 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self._send_json(200, res, credential_bearing=True)
         return
 
+    def _resolve_tag_sentence_idx(
+        self, cfg: Any, session_zid_val: str,
+        top_sentence_idx: Optional[int], occurrence_targets: Optional[List[Dict[str, Any]]],
+    ) -> int:
+        if top_sentence_idx is not None:
+            return top_sentence_idx
+        if occurrence_targets is not None:
+            return occurrence_targets[0]["sentence_idx"]
+        adapter_ro = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
+            cfg, self.server.resolved_paths, read_only=True
+        )
+        distinct_sentences = set()
+        if getattr(adapter_ro, 'backend_name', '') == 'sqlite' and hasattr(adapter_ro, 'db'):
+            for w in adapter_ro.db.get_words_by_session(session_zid_val):
+                if w.get("sentence_index") is not None:
+                    distinct_sentences.add(int(w["sentence_index"]))
+        if len(distinct_sentences) > 1:
+            raise StructuredError(
+                ErrorCode.INVALID_PAYLOAD,
+                "Explicit 'sentence_idx' is required when tagging a multi-sentence session",
+            )
+        return next(iter(distinct_sentences), 1)
+
     def _route_api_tag(self, method: str, path: str, qs: Dict[str, List[str]], match: Any = None):
         if method != 'POST':
             raise StructuredError(ErrorCode.METHOD_NOT_ALLOWED, f"Method {method} not allowed for {path}")
         body = self._read_json_body()
         self._authenticate_token(body, require_configured=True)
 
-        for req_field in ('session_zid', 'language', 'row_id', 'status', 'fingerprint'):
-            if req_field not in body:
-                raise StructuredError(ErrorCode.MISSING_FIELD, f"Missing required payload field: '{req_field}'")
-
-        tag_status = _parse_strict_bool(body["status"], "status")
-        row_id_val = _parse_strict_int(body["row_id"], "row_id", min_value=0)
-        token_order_val = (
-            _parse_strict_int(body["token_order"], "token_order", min_value=0)
-            if "token_order" in body and body["token_order"] is not None
-            else row_id_val
-        )
-        occurrence_targets = _parse_tag_occurrence_targets(body.get("occurrence_targets"))
-        session_zid_val, lang_val = _parse_tag_identity(body)
+        parsed = _parse_api_tag_request(body)
         cfg = operation_configuration(self.server.config)
         mapping_file = self.server.resolved_paths.get('anki_mapping_file') if self.server.resolved_paths else None
         mapping = load_anki_mapping(mapping_file) if mapping_file else None
         selected_col = resolve_selected_column(mapping)
-
-        if "sentence_idx" in body and body["sentence_idx"] is not None:
-            sentence_idx_val = _parse_strict_int(body["sentence_idx"], "sentence_idx", min_value=1)
-        elif occurrence_targets is not None:
-            sentence_idx_val = occurrence_targets[0]["sentence_idx"]
-        else:
-            adapter_ro = getattr(self.server.arbiter, 'storage_adapter', None) or get_storage_adapter(
-                cfg, self.server.resolved_paths, read_only=True
-            )
-            distinct_sentences = set()
-            if getattr(adapter_ro, 'backend_name', '') == 'sqlite' and hasattr(adapter_ro, 'db'):
-                for w in adapter_ro.db.get_words_by_session(session_zid_val):
-                    if w.get("sentence_index") is not None:
-                        distinct_sentences.add(int(w["sentence_index"]))
-            if len(distinct_sentences) > 1:
-                raise StructuredError(
-                    ErrorCode.INVALID_PAYLOAD,
-                    "Explicit 'sentence_idx' is required when tagging a multi-sentence session",
-                )
-            sentence_idx_val = next(iter(distinct_sentences), 1)
+        sentence_idx_val = self._resolve_tag_sentence_idx(
+            cfg, parsed["session_zid"], parsed["top_sentence_idx"], parsed["occurrence_targets"]
+        )
 
         req_zid = generate_server_zid(self.server)
         deltas = _build_tag_deltas(
-            row_id_val,
-            token_order_val,
+            parsed["row_id"],
+            parsed["token_order"],
             sentence_idx_val,
             selected_col,
-            tag_status,
-            occurrence_targets,
+            parsed["tag_status"],
+            parsed["occurrence_targets"],
         )
         res = self.server.arbiter.save_session(
-            session_zid=session_zid_val,
+            session_zid=parsed["session_zid"],
             deltas=deltas,
-            fingerprint=body["fingerprint"],
-            language=lang_val,
+            fingerprint=parsed["fingerprint"],
+            language=parsed["language"],
             zid=req_zid,
         )
         self._send_json(200, {

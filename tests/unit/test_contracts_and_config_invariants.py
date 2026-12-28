@@ -5272,3 +5272,99 @@ def test_save_admission_pure_contracts_d1_d2_d8_d10_d11() -> None:
         with pytest.raises(bc.BundleContractError) as ord_exc:
             bc.parse_optional_client_save_ordering(*bad_pair)
         assert ord_exc.value.error_code == "INVALID_PAYLOAD", bad_pair
+
+
+def test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag() -> None:
+    """Phase 2B pure contracts: Tag fp/coords (F23), sentinel rejection (F24), Reword/Export word_id (F18-F20)."""
+    import kardenwort_bundle_contracts as bc
+    import kardenwort_reword as reword
+    import kardenwort_translation_validation as tv
+
+    # 1. F23: parse_required_tag_fingerprint + validate_tag_sentence_consistency
+    assert bc.parse_required_tag_fingerprint({"fingerprint": "abc123"}) == "abc123"
+    assert bc.parse_required_tag_fingerprint({"expected_fingerprint": "abc123"}) == "abc123"
+    assert bc.parse_required_tag_fingerprint({"fingerprint": "abc123", "expected_fingerprint": "abc123"}) == "abc123"
+    with pytest.raises(bc.BundleContractError) as miss_exc:
+        bc.parse_required_tag_fingerprint({})
+    assert miss_exc.value.error_code == "MISSING_FIELD"
+    for bad_tag in (
+        {"fingerprint": None},
+        {"fingerprint": ""},
+        {"fingerprint": "   "},
+        {"fingerprint": 42},
+        {"fingerprint": True},
+        {"expected_fingerprint": None},
+        {"expected_fingerprint": "  "},
+        {"fingerprint": "fp1", "expected_fingerprint": "fp2"},
+    ):
+        with pytest.raises(bc.BundleContractError) as bad_exc:
+            bc.parse_required_tag_fingerprint(bad_tag)
+        assert bad_exc.value.error_code == "INVALID_PAYLOAD", bad_tag
+
+    bc.validate_tag_sentence_consistency(1, [{"sentence_idx": 1, "token_order": 0}])
+    bc.validate_tag_sentence_consistency(None, [{"sentence_idx": 1, "token_order": 0}])
+    with pytest.raises(bc.BundleContractError) as sent_exc:
+        bc.validate_tag_sentence_consistency(2, [{"sentence_idx": 1, "token_order": 0}])
+    assert sent_exc.value.error_code == "INVALID_PAYLOAD"
+
+    # 2. F24: is_valid_source_translation_output rejects sentinels & empty maps, accepts real prose
+    assert tv.is_valid_source_translation_output({0: "Guten Tag."}) is True
+    assert tv.is_valid_source_translation_output(
+        {0: "One.", 1: "Two.", "PADDED": {0: "One. Two.", 1: "One. Two."}}
+    ) is True
+    for bad_out in (
+        None,
+        "",
+        {},
+        {0: ""},
+        {0: "[Translation Error: socket failed]"},
+        {0: "[Error: 429 Too Many Requests]"},
+        {0: "[FAILED]"},
+        {0: "HTTP 429 Too Many Requests"},
+        {0: "Valid.", "PADDED": {0: "[Translation Error: bad]"}},
+    ):
+        assert tv.is_valid_source_translation_output(bad_out) is False, bad_out
+
+    # 3. F18-F20: Pure word_id ownership on Re-word and Export (valid, stale, TSV-forbidden, visual)
+    headers = ["SentenceSourceIndex", "TokenOrder", "WordSource", "Quotation"]
+    rows = [
+        ["1", "0", "neben", "Beim"],
+        ["1", "0", "bei", "Beim"],
+        ["1", "1", "Haus", "Haus"],
+    ]
+    wids = (101, 102, 103)
+    sel_ok = reword.resolve_selection(
+        rows, headers,
+        targets=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "neben", "word_id": 101}],
+        row_word_ids=wids,
+    )
+    assert sel_ok.rows == (0,) and sel_ok.word_ids == (101,)
+    assert reword.resolve_export_selection(
+        rows, headers,
+        targets=[{"sentence_idx": 1, "token_order": 0, "word_id": 101}],
+        row_word_ids=wids,
+    ) == (0,)
+
+    for stale_t in (
+        [{"sentence_idx": 1, "token_order": 0, "target_lemma": "bei", "word_id": 101}],
+        [{"sentence_idx": 1, "token_order": 0, "target_lemma": "neben", "word_id": 999}],
+        [{"sentence_idx": 1, "token_order": 1, "target_lemma": "Haus", "word_id": 101}],
+    ):
+        with pytest.raises(reword.StaleRewordTarget):
+            reword.resolve_selection(rows, headers, targets=stale_t, row_word_ids=wids)
+        with pytest.raises(reword.StaleRewordTarget):
+            reword.resolve_export_selection(rows, headers, targets=stale_t, row_word_ids=wids)
+
+    # Working TSV (row_word_ids=None) forbids SQLite word_id
+    with pytest.raises(reword.InvalidRewordTarget):
+        reword.resolve_selection(
+            rows, headers,
+            targets=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "neben", "word_id": 101}],
+            row_word_ids=None,
+        )
+    with pytest.raises(reword.InvalidRewordTarget):
+        reword.resolve_export_selection(
+            rows, headers,
+            targets=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "neben", "word_id": 101}],
+            row_word_ids=None,
+        )

@@ -7673,7 +7673,7 @@ class SqliteStorageAdapter(StorageAdapter):
         with (contextlib.nullcontext(connection) if connection is not None else self.db.get_connection(zid=zid)) as conn:
             if not conn.in_transaction:
                 conn.execute("BEGIN IMMEDIATE")
-            self._assert_active_session_in_conn(conn, session_zid)
+            self._assert_existing_active_session_in_conn(conn, session_zid)
             self._persist_retext_sentences(conn, session_zid, main, 'sentence_destination', provenance)
             self._persist_retext_sentences(conn, session_zid, padded, 'sentence_destination2', provenance)
             self._persist_retext_context(conn, session_zid, main, padded)
@@ -7785,42 +7785,68 @@ class SqliteStorageAdapter(StorageAdapter):
             code = ErrorCode.ROW_STALE if err.error_code == "ROW_STALE" else ErrorCode.INVALID_STATE
             raise StructuredError(code, err.message) from err
 
-    def enrich_session_intellifiller(
-        self, session_zid: str, prompt_name: str, selected_rows=None, reprocess=False,
-        zid=None, trace_id=None, token_orders=None, target_coordinates=None, visual_indices=None,
-    ) -> bool:
-        """Enrich exact occurrences in memory, then commit one validated batch."""
+    def _prepare_intellifiller_context(self, session_zid: str, target_coordinates: Any, zid: Any):
         try:
             reword.validate_session_targets(session_zid, target_coordinates)
         except ValueError as exc:
             raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
         restored = self.restore_session(session_zid)
-        reject_undetermined_language(
-            restored.get("source_language") or (restored.get("session") or {}).get("source_language"),
-            context="enrich",
-        )
+        sess_lang = restored.get("source_language") or (restored.get("session") or {}).get("source_language")
+        reject_undetermined_language(sess_lang, context="enrich")
         headers, rows = reword.restored_manifest_rows(restored)
         mapping = load_anki_mapping(self.resolved_paths.get('anki_mapping_file'))
         roles = get_role_fields(mapping, headers)
-        rows = sort_session_data_rows(rows, headers, restored.get('source_language'),
-                                      self.config, self.resolved_paths, role_fields=roles)
+        rows = sort_session_data_rows(
+            rows, headers, restored.get('source_language'),
+            self.config, self.resolved_paths, role_fields=roles,
+        )
+        restored_words = restored.get('words') or []
+        row_word_ids = align_sqlite_row_word_ids(rows, headers, roles, restored_words)
+        return restored, headers, rows, roles, restored_words, row_word_ids, (zid or session_zid)
+
+    @staticmethod
+    def _assert_reword_owners_survived(expected_owners: Dict[Any, Any], surviving_ids: List[int]) -> None:
+        if expected_owners and not surviving_ids:
+            raise StructuredError(
+                ErrorCode.ROW_STALE,
+                "Re-word target owner changed while enrichment was in progress",
+            )
+
+    def enrich_session_intellifiller(
+        self, session_zid: str, prompt_name: str, selected_rows=None, reprocess=False,
+        zid=None, trace_id=None, token_orders=None, target_coordinates=None, visual_indices=None,
+    ) -> bool:
+        """Enrich exact occurrences in memory, then commit one validated batch."""
+        restored, headers, rows, roles, restored_words, row_word_ids, eff_zid = self._prepare_intellifiller_context(
+            session_zid, target_coordinates, zid
+        )
         source = restored.get('source_text', '')
-        selection = resolve_reword_request(rows, headers, roles, source, self.config,
+        selection = resolve_reword_request(
+            rows, headers, roles, source, self.config,
             targets=target_coordinates, selected_rows=selected_rows, token_orders=token_orders,
-            visual_indices=visual_indices, all_rows=selected_rows is None)
+            visual_indices=visual_indices, all_rows=selected_rows is None,
+            row_word_ids=row_word_ids,
+        )
         from kardenwort_enrichment import eligible_selection, enrich_rows
         selection = eligible_selection(rows, headers, selection, roles, prompt_name, reprocess)
         if not selection.rows:
             return True
+        expected_owners = capture_sqlite_reword_owners(selection, restored_words)
         scratch = reword_scratch_rows(rows, headers, roles, selection, source)
         updated_headers, updated_rows, fields = enrich_rows(
             scratch, headers, selection, restored.get('source_language'), prompt_name,
-            self.config, query_intellifiller_server, zid or session_zid, trace_id,
-            roles=roles, base_dir=self.resolved_paths.get('base_dir'))
+            self.config, query_intellifiller_server, eff_zid, trace_id,
+            roles=roles, base_dir=self.resolved_paths.get('base_dir'),
+        )
         output = checked_provider_rows(rows, headers, updated_rows, updated_headers, roles)
         changes = reword.provider_changes(rows, headers, output, updated_headers, selection, roles, fields)
-        commit_reword_sqlite(self, session_zid, changes, selection, roles, rows, headers,
-                             source, self.config, zid or session_zid)
+        surviving_ids: List[int] = []
+        commit_reword_sqlite(
+            self, session_zid, changes, selection, roles, rows, headers,
+            source, self.config, eff_zid,
+            expected_owners=expected_owners, surviving_ids_out=surviving_ids,
+        )
+        self._assert_reword_owners_survived(expected_owners, surviving_ids)
         return True
 
     def delete_session(self, session_zid: str, zid: Optional[str] = None) -> bool:
@@ -7890,6 +7916,12 @@ class SqliteStorageAdapter(StorageAdapter):
                         manifest_rows, manifest_headers, role_fields, eff_lang, self.config, self.resolved_paths
                     )
                 )
+                restored_words = restored.get("words") or []
+                row_word_ids = (
+                    tuple(int(w["id"]) for w in restored_words)
+                    if len(restored_words) == len(manifest_rows)
+                    else align_sqlite_row_word_ids(manifest_rows, manifest_headers, role_fields, restored_words)
+                )
                 resolved_explicit = reword.resolve_export_selection(
                     manifest_rows,
                     manifest_headers,
@@ -7902,7 +7934,10 @@ class SqliteStorageAdapter(StorageAdapter):
                     sentence_field=sentence_field,
                     allow_unmapped_indices=allow_unmapped,
                     lemma_field=role_fields.get("lemma"),
+                    row_word_ids=row_word_ids,
                 )
+            except reword.StaleRewordTarget as exc:
+                raise StructuredError(ErrorCode.ROW_STALE, str(exc)) from exc
             except ValueError as exc:
                 raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
@@ -11842,6 +11877,14 @@ def _translate_text_impl(text, source, target, config, resolved_paths, provider=
         providers_to_try = ['google']
     if strategy == 'strict':
         providers_to_try = providers_to_try[:1]
+    elif strategy == 'offline_fallback':
+        head_p = providers_to_try[0]
+        if head_p in OFFLINE_TRANSLATION_PROVIDERS:
+            providers_to_try = [head_p]
+        elif 'argos' in providers_to_try or 'argos' in configured_chain:
+            providers_to_try = [head_p, 'argos']
+        else:
+            providers_to_try = [head_p]
 
     check_ips_str = config.get(SEC_PIPELINE, 'fast_connectivity_check_ips', fallback=config.get(SEC_PIPELINE, 'fast_connectivity_check_ip', fallback='8.8.8.8, 1.1.1.1')) if config and config.has_section(SEC_PIPELINE) else ''
     check_ips = [ip.strip() for ip in check_ips_str.split(',') if ip.strip()]
@@ -11922,10 +11965,7 @@ def _translate_text_impl(text, source, target, config, resolved_paths, provider=
                     else:
                         logger.warning(f"Primary provider '{current_provider}' failed: {e}. Network is online or offline unconfirmed. Raising exception...")
                         raise e
-                if is_last:
-                    raise e
-                idx += 1
-                continue
+                raise e
 
             # strategy == 'chain'
             offline_target_idx = (
@@ -25592,6 +25632,8 @@ def resolve_reword_request(rows, headers, role_fields, source_text='', config=No
         return reword.resolve_selection(rows, headers, visual_manifest=manifest,
             sentence_field=role_fields.get('sentence_index', 'SentenceSourceIndex'),
             lemma_field=role_fields.get('lemma'), **selectors)
+    except reword.StaleRewordTarget as exc:
+        raise StructuredError(ErrorCode.ROW_STALE, str(exc)) from exc
     except reword.InvalidRewordTarget as exc:
         raise StructuredError(ErrorCode.INVALID_PAYLOAD, str(exc)) from exc
 
@@ -25608,6 +25650,9 @@ def reword_source_manifest(rows, headers, roles, source, config):
 
 
 def reword_descriptors(selection):
+    wids = getattr(selection, 'word_ids', ()) or ()
+    if len(wids) == len(selection.keys):
+        return [reword._key_descriptor(key, word_id=wid) for key, wid in zip(selection.keys, wids)]
     return [reword._key_descriptor(key) for key in selection.keys]
 
 
@@ -25749,6 +25794,9 @@ def _canonicalize_sqlite_role_values(values, roles):
     return normalized
 
 
+_REWORD_TRACKED_SQLITE_FIELDS = ('word_destination', 'ipa', 'morphology', 'pos', 'gender')
+
+
 def _sqlite_word_manifest(words):
     counts = {}
     for word in words:
@@ -25759,10 +25807,68 @@ def _sqlite_word_manifest(words):
     for word in words:
         pair = (int(word['sentence_index']), int(word['token_order']))
         if pair in shared_pairs:
-            manifest[(*pair, str(word.get('lemma') or '').strip().lower())] = word
+            manifest[(*pair, bundle_contracts.normalize_lemma_key(word.get('lemma')))] = word
         else:
             manifest[pair] = word
     return manifest, shared_pairs
+
+
+def align_sqlite_row_word_ids(rows, headers, role_fields, words):
+    """Map display-ordered SQLite session rows to authoritative word_id values."""
+    if not rows:
+        return ()
+    sent_field = (role_fields or {}).get('sentence_index', 'SentenceSourceIndex')
+    lemma_field = (role_fields or {}).get('lemma')
+    keys = reword.row_keys(rows, headers, sent_field, lemma_field=lemma_field)
+    row_lemmas = reword._manifest_lemmas(rows, headers, lemma_field=lemma_field)
+    manifest, shared_pairs = _sqlite_word_manifest(words or ())
+    aligned = []
+    for idx, key in enumerate(keys):
+        word = manifest.get(key)
+        if word is None and len(key) == 3 and (key[0], key[1]) not in shared_pairs:
+            word = manifest.get((key[0], key[1]))
+        if word is not None and row_lemmas is not None and idx < len(row_lemmas) and row_lemmas[idx]:
+            if bundle_contracts.normalize_lemma_key(word.get('lemma')) != row_lemmas[idx]:
+                word = None
+        wid = word.get('id') if isinstance(word, dict) else None
+        aligned.append(int(wid) if type(wid) is int and wid >= 1 else None)
+    return tuple(aligned)
+
+
+def _owner_snapshot_from_word(word):
+    return {
+        'id': int(word['id']),
+        'sentence_index': int(word['sentence_index']),
+        'token_order': int(word['token_order']),
+        'lemma_key': bundle_contracts.normalize_lemma_key(word.get('lemma')),
+        'fields': {
+            col: ('' if word.get(col) is None else str(word.get(col)))
+            for col in _REWORD_TRACKED_SQLITE_FIELDS
+        },
+    }
+
+
+def capture_sqlite_reword_owners(selection, words):
+    """Freeze pre-provider owner identity and mutable field baselines for selected targets."""
+    words_list = words or ()
+    words_by_id = {
+        int(w['id']): w
+        for w in words_list
+        if isinstance(w, dict) and type(w.get('id')) is int and w['id'] >= 1
+    }
+    manifest, shared_pairs = _sqlite_word_manifest(words_list)
+    wids = getattr(selection, 'word_ids', ()) or ()
+    owners = {}
+    for pos, key in enumerate(selection.keys):
+        wid = wids[pos] if pos < len(wids) else None
+        word = words_by_id.get(wid) if wid is not None else None
+        if word is None:
+            word = manifest.get(key)
+            if word is None and len(key) == 3 and (key[0], key[1]) not in shared_pairs:
+                word = manifest.get((key[0], key[1]))
+        if isinstance(word, dict) and type(word.get('id')) is int and word['id'] >= 1:
+            owners[key] = _owner_snapshot_from_word(word)
+    return owners
 
 
 def _resolve_manifest_word(manifest, shared_pairs, key):
@@ -25776,24 +25882,75 @@ def _resolve_manifest_word(manifest, shared_pairs, key):
     raise reword.InvalidRewordTarget('Re-word target no longer exists')
 
 
-def reword_sqlite_updates(words, changes, selection, roles, visual_manifest, keys):
+def _resolve_expected_reword_owner(words_by_id, expected):
+    word = words_by_id.get(expected['id'])
+    if word is None:
+        return None
+    if (int(word['sentence_index']), int(word['token_order'])) != (
+        expected['sentence_index'], expected['token_order']
+    ):
+        return None
+    if bundle_contracts.normalize_lemma_key(word.get('lemma')) != expected['lemma_key']:
+        return None
+    return word
+
+
+def _protect_manual_reword_fields(values, word, expected):
+    baseline = expected.get('fields') or {}
+    filtered = {}
+    has_content_change = False
+    for col, val in values.items():
+        if col in _REWORD_TRACKED_SQLITE_FIELDS:
+            cur_val = '' if word.get(col) is None else str(word.get(col))
+            if cur_val != baseline.get(col, ''):
+                continue
+            has_content_change = True
+        elif col != 'word_provenance':
+            has_content_change = True
+        filtered[col] = val
+    return filtered if has_content_change else {}
+
+
+def reword_sqlite_updates(
+    words, changes, selection, roles, visual_manifest, keys,
+    *, expected_owners=None, surviving_ids_out=None,
+):
     manifest, shared_pairs = _sqlite_word_manifest(words)
+    words_by_id = {
+        int(w['id']): w
+        for w in words
+        if isinstance(w, dict) and type(w.get('id')) is int and w['id'] >= 1
+    }
     updates = []
     for key in selection.keys:
         if key not in changes:
             continue
-        word = _resolve_manifest_word(manifest, shared_pairs, key)
+        expected = expected_owners.get(key) if expected_owners is not None else None
+        if expected is not None:
+            word = _resolve_expected_reword_owner(words_by_id, expected)
+            if word is None:
+                continue
+            if surviving_ids_out is not None:
+                surviving_ids_out.append(int(word['id']))
+        else:
+            word = _resolve_manifest_word(manifest, shared_pairs, key)
         raw_values = dict(changes[key])
         extra = reword_occurrence_fields(word, raw_values, selection, roles, visual_manifest, keys)
         values = _canonicalize_sqlite_role_values(raw_values, roles)
         if extra is not None:
             values['extra_fields'] = extra
+        if expected is not None:
+            values = _protect_manual_reword_fields(values, word, expected)
+            if not values:
+                continue
         updates.append(dict(id=word['id'], sentence_index=key[0], token_order=key[1], updates=values))
     return updates
 
 
-def commit_reword_sqlite(adapter, session_zid, changes, selection, roles, rows, headers,
-                         source, config, zid, connection=None):
+def commit_reword_sqlite(
+    adapter, session_zid, changes, selection, roles, rows, headers,
+    source, config, zid, connection=None, *, expected_owners=None, surviving_ids_out=None,
+):
     with (contextlib.nullcontext(connection) if connection is not None else adapter.db.transaction(zid=zid)) as conn:
         words = [dict(row) for row in conn.execute(
             'SELECT * FROM words WHERE session_zid = ?', (session_zid,)).fetchall()]
@@ -25805,7 +25962,12 @@ def commit_reword_sqlite(adapter, session_zid, changes, selection, roles, rows, 
         contextual = any(parse_extra_fields_strict(word.get('extra_fields'), record_label=f"word_id={word.get('id', '?')}").get('occurrence_data')
                          for word in words if (word['sentence_index'], word['token_order']) in change_pairs)
         manifest = reword_source_manifest(rows, headers, roles, source, config) if contextual or selection.visuals else {}
-        updates = reword_sqlite_updates(words, changes, selection, roles, manifest, keys)
+        updates = reword_sqlite_updates(
+            words, changes, selection, roles, manifest, keys,
+            expected_owners=expected_owners, surviving_ids_out=surviving_ids_out,
+        )
+        if not updates:
+            return 0
         return adapter.db.batch_update_words(session_zid, updates, zid=zid, connection=conn)
 
 

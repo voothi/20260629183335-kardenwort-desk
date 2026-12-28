@@ -1,11 +1,20 @@
 """Pure Re-word identity resolution; visual positions never become write keys."""
 from dataclasses import dataclass
 
+from kardenwort_bundle_contracts import (
+    BundleContractError,
+    normalize_lemma_key,
+    parse_word_id_aliases,
+)
 from kardenwort_translation_validation import is_unfinished_translation
 
 
 class InvalidRewordTarget(ValueError):
     """Malformed or contradictory request, translated at the application boundary."""
+
+
+class StaleRewordTarget(InvalidRewordTarget):
+    """Well-formed occurrence target whose authoritative owner changed or disappeared."""
 
 
 @dataclass(frozen=True)
@@ -14,6 +23,7 @@ class RewordSelection:
     rows: tuple
     visuals: tuple
     visual_keys: tuple = ()
+    word_ids: tuple = ()
 
 
 @dataclass(frozen=True)
@@ -56,21 +66,23 @@ def _norm_target_lemma(item):
     raw = item.get('target_lemma') if item.get('target_lemma') is not None else item.get('lemma')
     if raw is None:
         return None
-    clean = str(raw).strip().lower()
+    clean = normalize_lemma_key(raw)
     return clean or None
 
 
-def _key_descriptor(key, session_zid=None):
+def _key_descriptor(key, session_zid=None, word_id=None):
     item = dict(sentence_idx=key[0], token_order=key[1])
     if len(key) > 2:
         item['target_lemma'] = key[2]
     if session_zid is not None:
         item['session_zid'] = session_zid
+    if word_id is not None:
+        item['word_id'] = word_id
     return item
 
 
 def _validated_occurrence_lemma(pair):
-    lemma = str(pair[2] or '').strip().lower()
+    lemma = normalize_lemma_key(pair[2] or '')
     if not lemma:
         raise InvalidRewordTarget('Malformed SQLite occurrence identity')
     return lemma
@@ -150,7 +162,7 @@ def _pair_counts(pairs):
 def _row_lemma_key(row, lemma_col):
     if lemma_col < 0 or len(row) <= lemma_col:
         raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
-    lemma = str(row[lemma_col]).strip().lower()
+    lemma = normalize_lemma_key(row[lemma_col])
     if not lemma:
         raise InvalidRewordTarget('Duplicate occurrence identity in manifest')
     return lemma
@@ -286,38 +298,108 @@ def _manifest_lemmas(rows, headers, lemma_field=None):
     if lemma_col < 0:
         return None
     return tuple(
-        str(row[lemma_col]).strip().lower() if len(row) > lemma_col and row[lemma_col] is not None else ''
+        normalize_lemma_key(row[lemma_col]) if len(row) > lemma_col and row[lemma_col] is not None else ''
         for row in rows
     )
 
 
+def _extract_target_word_id(item):
+    try:
+        return parse_word_id_aliases(item)
+    except BundleContractError as exc:
+        raise InvalidRewordTarget(exc.message) from exc
+
+
+def _build_word_id_index(row_word_ids, expected_len):
+    if row_word_ids is None:
+        return None
+    if len(row_word_ids) != expected_len:
+        raise InvalidRewordTarget('Authoritative word_id manifest does not match session rows')
+    return {
+        wid: idx
+        for idx, wid in enumerate(row_word_ids)
+        if wid is not None
+    }
+
+
+def _validate_target_word_ids_absent(targets):
+    for item in targets:
+        if _extract_target_word_id(item) is not None:
+            raise InvalidRewordTarget("Field 'word_id' is not supported for working TSV targets")
+
+
+def _collect_visual_word_ids(targets):
+    expected_by_visual = {}
+    for item in targets:
+        if 'visual_idx' not in item:
+            continue
+        wid = _extract_target_word_id(item)
+        if wid is None:
+            continue
+        vis = index_value(item['visual_idx'])
+        if vis in expected_by_visual and expected_by_visual[vis] != wid:
+            raise InvalidRewordTarget('Contradictory Re-word visual word_id')
+        expected_by_visual[vis] = wid
+    return expected_by_visual
+
+
+def _verify_visual_target_word_ids(targets, indices, visuals, row_word_ids):
+    if row_word_ids is None:
+        _validate_target_word_ids_absent(targets)
+        return
+    expected_by_visual = _collect_visual_word_ids(targets)
+    for idx, vis in zip(indices, visuals):
+        expected_wid = expected_by_visual.get(vis)
+        if expected_wid is not None and row_word_ids[idx] != expected_wid:
+            raise StaleRewordTarget(f'Visual target {vis} no longer belongs to word_id {expected_wid}')
+
+
+def _selection_word_ids(requested, row_word_ids):
+    if row_word_ids is None:
+        return ()
+    return tuple(row_word_ids[index] for index in requested)
+
+
 def resolve_selection(rows, headers, targets=None, selected_rows=None, token_orders=None,
                       visual_indices=None, visual_manifest=None, all_rows=False,
-                      sentence_field='SentenceSourceIndex', lemma_field=None):
+                      sentence_field='SentenceSourceIndex', lemma_field=None, row_word_ids=None):
     targets = descriptors(targets)
     keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     row_lemmas = _manifest_lemmas(rows, headers, lemma_field=lemma_field)
     selected = token_indices(keys, token_orders, list_indices(selected_rows, len(rows)))
     visuals = request_visuals(targets, visual_indices)
     visual_sentences = _visual_sentence_constraints(targets)
-    requested = occurrence_indices(targets, keys, row_lemmas=row_lemmas)
+    requested = occurrence_indices(targets, keys, row_lemmas=row_lemmas, row_word_ids=row_word_ids)
     requested, visual_keys = resolve_visual_selection(
-        keys, requested, selected, visuals, visual_manifest, visual_sentences=visual_sentences
+        keys, requested, selected, visuals, visual_manifest,
+        visual_sentences=visual_sentences, targets=targets, row_word_ids=row_word_ids,
     )
     requested = agree(selected, requested)
     if requested is None:
         requested = tuple(range(len(rows))) if all_rows else ()
-    return RewordSelection(tuple(keys[index] for index in requested), tuple(requested), visuals,
-                           visual_keys)
+    return RewordSelection(
+        tuple(keys[index] for index in requested),
+        tuple(requested),
+        visuals,
+        visual_keys,
+        _selection_word_ids(requested, row_word_ids),
+    )
 
 
-def resolve_visual_selection(keys, requested, selected, visuals, manifest, visual_sentences=None):
+def _verify_visual_constraints(keys, indices, visuals, visual_sentences, targets, row_word_ids):
+    if visual_sentences:
+        _check_visual_sentences(keys, indices, visuals, visual_sentences)
+    if targets:
+        _verify_visual_target_word_ids(targets, indices, visuals, row_word_ids)
+
+
+def resolve_visual_selection(keys, requested, selected, visuals, manifest,
+                             visual_sentences=None, targets=None, row_word_ids=None):
     if not visuals:
         return requested, ()
     allowed = requested if requested is not None else selected
     indices = tuple(unique_visual(value, manifest or {}, allowed) for value in visuals)
-    if visual_sentences:
-        _check_visual_sentences(keys, indices, visuals, visual_sentences)
+    _verify_visual_constraints(keys, indices, visuals, visual_sentences, targets, row_word_ids)
     requested = agree(requested, tuple(dict.fromkeys(indices)))
     return requested, tuple((keys[index], visual) for index, visual in zip(indices, visuals))
 
@@ -329,11 +411,41 @@ def _target_occurrence_key(item):
     return (sentence_idx, token_order, target_lemma) if target_lemma else (sentence_idx, token_order)
 
 
-def occurrence_indices(targets, keys, row_lemmas=None):
+def _resolve_target_by_word_id(key, wid, keys, row_lemmas, wid_to_idx):
+    if wid not in wid_to_idx:
+        raise StaleRewordTarget(f'Requested word_id {wid} is absent from the current session')
+    idx = wid_to_idx[wid]
+    if keys[idx][:2] != (key[0], key[1]):
+        raise StaleRewordTarget(f'Target word_id {wid} no longer matches coordinates ({key[0]}, {key[1]})')
+    if len(key) == 3 and not _fallback_lemma_matches(key, idx, row_lemmas):
+        raise StaleRewordTarget(f'Target word_id {wid} no longer owns lemma {key[2]!r}')
+    return idx
+
+
+def _resolve_target_index(item, exact, by_pair, keys, row_lemmas, wid_to_idx):
+    key = _target_occurrence_key(item)
+    wid = _extract_target_word_id(item)
+    if wid is not None:
+        if wid_to_idx is None:
+            raise InvalidRewordTarget("Field 'word_id' is not supported for working TSV targets")
+        return _resolve_target_by_word_id(key, wid, keys, row_lemmas, wid_to_idx)
+    return _resolve_lookup_key(key, exact, by_pair, keys, row_lemmas=row_lemmas)
+
+
+def occurrence_indices(targets, keys, row_lemmas=None, row_word_ids=None):
     if not targets or descriptor_kind(targets[0]) == 'visual':
         return None
-    wanted = [_target_occurrence_key(item) for item in targets]
-    return lookup_occurrences(wanted, keys, row_lemmas=row_lemmas)
+    wid_to_idx = _build_word_id_index(row_word_ids, len(keys))
+    exact = {key: index for index, key in enumerate(keys)}
+    by_pair = {}
+    for index, key in enumerate(keys):
+        by_pair.setdefault((key[0], key[1]), []).append(index)
+    return tuple(
+        dict.fromkeys(
+            _resolve_target_index(item, exact, by_pair, keys, row_lemmas, wid_to_idx)
+            for item in targets
+        )
+    )
 
 
 def _is_unique_pair_fallback(item, matches, keys):
@@ -619,15 +731,17 @@ def manifest_occurrence_targets(manifest_rows, manifest_headers, selected_rows,
     return tuple(_key_descriptor(keys[index]) for index in indices)
 
 
-def export_explicit_targets(keys, targets=None, visual_indices=None, visual_manifest=None, row_lemmas=None):
+def export_explicit_targets(keys, targets=None, visual_indices=None, visual_manifest=None,
+                            row_lemmas=None, row_word_ids=None):
     """Resolve explicit occurrence or visual target descriptors against restored session keys."""
     target_list = descriptors(targets)
     visuals = request_visuals(target_list, visual_indices)
     visual_sentences = _visual_sentence_constraints(target_list)
-    requested = occurrence_indices(target_list, keys, row_lemmas=row_lemmas)
+    requested = occurrence_indices(target_list, keys, row_lemmas=row_lemmas, row_word_ids=row_word_ids)
     if visuals:
         requested, _ = resolve_visual_selection(
-            keys, requested, None, visuals, visual_manifest, visual_sentences=visual_sentences
+            keys, requested, None, visuals, visual_manifest,
+            visual_sentences=visual_sentences, targets=target_list, row_word_ids=row_word_ids,
         )
     return requested
 
@@ -665,7 +779,7 @@ def _empty_explicit_export(selected_rows, token_orders):
 def resolve_export_selection(rows, headers, targets=None, selected_rows=None, token_orders=None,
                              visual_indices=None, visual_manifest=None, rendered_manifest=None,
                              sentence_field='SentenceSourceIndex', allow_unmapped_indices=False,
-                             lemma_field=None):
+                             lemma_field=None, row_word_ids=None):
     """Resolve explicit export selectors to immutable DB row indices, or None for implicit mode.
 
     Authoritative occurrence or visual targets take precedence over legacy visual row and
@@ -676,7 +790,10 @@ def resolve_export_selection(rows, headers, targets=None, selected_rows=None, to
     """
     keys = row_keys(rows, headers, sentence_field, lemma_field=lemma_field)
     row_lemmas = _manifest_lemmas(rows, headers, lemma_field=lemma_field)
-    requested = export_explicit_targets(keys, targets, visual_indices, visual_manifest, row_lemmas=row_lemmas)
+    requested = export_explicit_targets(
+        keys, targets, visual_indices, visual_manifest,
+        row_lemmas=row_lemmas, row_word_ids=row_word_ids,
+    )
     if requested is not None:
         return requested
     if targets is not None or visual_indices is not None:

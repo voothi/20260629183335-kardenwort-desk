@@ -5659,6 +5659,7 @@ def test_save_admission_f21_f22_http_older_retext_after_newer_failure_and_delete
             assert (body_old.get("data") or {}).get("status") == "skipped", body_old
 
         # Case 2: Soft-deleted (trashed) AND hard-deleted sessions mid-flight refuse with 404 NOT_FOUND & evict cache
+        desk.clear_provider_cooldowns(config=env.config, resolved_paths=env.paths)
         for mode, zid_del in (("soft_delete", "20261228164154"), ("hard_delete", "20261228164155")):
             env.seed(zid_del, BASE_ROWS, text="Haus.\nBaum.", text_mode="multi")
             del_entered = threading.Event()
