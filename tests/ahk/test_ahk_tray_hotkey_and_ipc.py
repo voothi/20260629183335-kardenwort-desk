@@ -2297,6 +2297,22 @@ def test_ahk_save_admission_d13_refusals_and_uncertainty_forbid_cli_fallback(
                 self.end_headers()
                 self.wfile.write(body)
                 return
+            if mode == "200_wrong_session_zid":
+                body = b'{"status":"success","session_zid":"foreign-session"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if mode == "200_missing_session_zid":
+                body = b'{"status":"success"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             code = int(mode)
             err_map = {400: "INVALID_PAYLOAD", 403: "UNAUTHORIZED", 404: "NOT_FOUND", 409: "ROW_STALE"}
             body = json.dumps({"status": "error", "error_code": err_map[code], "message": f"refused {code}"}).encode(
@@ -2315,7 +2331,19 @@ def test_ahk_save_admission_d13_refusals_and_uncertainty_forbid_cli_fallback(
     server.start()
     observations: dict[str, dict[str, Any]] = {}
     try:
-        modes = ("400", "403", "404", "409", "timeout_committed", "200_empty", "200_empty_obj", "200_non_json")
+        modes = [
+            "400",
+            "403",
+            "404",
+            "409",
+            "timeout_committed",
+            "200_empty",
+            "200_empty_obj",
+            "200_non_json",
+            "200_wrong_session_zid",
+        ]
+        if action == "save":
+            modes.append("200_missing_session_zid")
         for mode in modes:
             mode_state["mode"] = mode
             mode_state["received"].clear()
@@ -2449,3 +2477,683 @@ def test_ahk_save_admission_d13_persist_selection_classifies_refusal_timeout_and
         violations.append(f"offline: expected non-uncertain offline classification, got {off_obj}")
 
     assert not violations, f"D13 persist_selection violations: {violations} | raw={raw_results}"
+
+
+_D13_FAILED_IO_SPECS: dict[str, dict[str, str]] = {
+    "save": {
+        "state": "FSM_SAVING",
+        "start_ev": "EV_SAVE_CLICK",
+        "fail_ev": "EV_SAVE_FAILED",
+        "start_apply": "ActionSaveStartApply",
+        "start_io": "ActionSaveStartIO",
+        "fail_apply": "ActionSaveFailedApply",
+        "fail_io": "ActionSaveFailedIO",
+        "refused_status": "Save refused; changes retained",
+        "def_fail_status": "Save failed",
+        "bad_modal_prefix": "Save failed:",
+    },
+    "export": {
+        "state": "FSM_EXPORTING",
+        "start_ev": "EV_EXPORT_CLICK",
+        "fail_ev": "EV_EXPORT_FAILED",
+        "start_apply": "ActionExportStartApply",
+        "start_io": "ActionExportStartIO",
+        "fail_apply": "ActionExportFailedApply",
+        "fail_io": "ActionExportFailedIO",
+        "refused_status": "Export refused; selection retained",
+        "def_fail_status": "Export failed",
+        "bad_modal_prefix": "Export failed:",
+    },
+    "retext": {
+        "state": "FSM_RETEXTING",
+        "start_ev": "EV_RETEXT_CLICK",
+        "fail_ev": "EV_RETEXT_FAILED",
+        "start_apply": "ActionRetextStartApply",
+        "start_io": "ActionRetextStartIO",
+        "fail_apply": "ActionRetextFailedApply",
+        "fail_io": "ActionRetextFailedIO",
+        "refused_status": "Re-text refused",
+        "def_fail_status": "Re-text failed",
+        "bad_modal_prefix": "Failed to start re-texting:",
+    },
+    "reword": {
+        "state": "FSM_REPROCESSING",
+        "start_ev": "EV_REPROCESS_CLICK",
+        "fail_ev": "EV_REPROCESS_FAILED",
+        "start_apply": "ActionReprocessStartApply",
+        "start_io": "ActionReprocessStartIO",
+        "fail_apply": "ActionReprocessFailedApply",
+        "fail_io": "ActionReprocessFailedIO",
+        "refused_status": "Re-process refused; selection retained",
+        "def_fail_status": "Re-process failed",
+        "bad_modal_prefix": "Failed to start re-processing:",
+    },
+}
+
+
+def _d13_run_real_fsm_failed_io_probe(
+    ahk_env: AhkEnv,
+    case_dir: Path,
+    *,
+    action: str,
+    port: int,
+    token: str = AHK_TOKEN,
+    cli_exit_code: int = 1,
+) -> dict[str, Any]:
+    spec = _D13_FAILED_IO_SPECS[action]
+    case_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = case_dir / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+    needed = (
+        "FormatHttpHost",
+        "BuildEndpointBaseUrl",
+        "SanitizeDiagnostic",
+        "ResolveControllerEndpoint",
+        "_ExtractHttpErrorCode",
+        "JSON_Stringify",
+        "SendControllerRequest",
+        "FsmInit",
+        "FsmDispatch",
+        "FsmLog",
+        "UpdateStatus",
+        "UpdateButtonState",
+        spec["start_apply"],
+        spec["start_io"],
+        spec["fail_apply"],
+        spec["fail_io"],
+    )
+    extracted = "\n".join(_extract_ahk_function(ahk_env.source, fn) for fn in needed if f"\n{fn}(" in ahk_env.source)
+    out_file = case_dir / "failed_io_result.json"
+    start_payload = '""' if action == "save" else '"[0]"'
+
+    harness = f"""#Requires AutoHotkey v2.0
+#NoTrayIcon
+#SingleInstance Off
+global G_ServerHost := "127.0.0.1"
+global G_ServerPort := {port}
+global G_ControllerPort := {port}
+global G_ServerApiKey := "{token}"
+global G_FsmTestMode := false
+global G_FsmDispatching := false
+global FSM_LOADING := "LOADING", FSM_IDLE := "IDLE", FSM_SAVING := "SAVING"
+global FSM_RELOADING := "RELOADING", FSM_REPROCESSING := "REPROCESSING"
+global FSM_RETEXTING := "RETEXTING", FSM_EXPORTING := "EXPORTING"
+global FSM_CLOSING := "CLOSING", FSM_ERROR := "ERROR"
+global EV_SAVE_CLICK := "EV_SAVE_CLICK", EV_SAVE_SUCCESS := "EV_SAVE_SUCCESS", EV_SAVE_FAILED := "EV_SAVE_FAILED"
+global EV_EXPORT_CLICK := "EV_EXPORT_CLICK", EV_EXPORT_DONE := "EV_EXPORT_DONE", EV_EXPORT_FAILED := "EV_EXPORT_FAILED"
+global EV_RETEXT_CLICK := "EV_RETEXT_CLICK", EV_RETEXT_DONE := "EV_RETEXT_DONE", EV_RETEXT_FAILED := "EV_RETEXT_FAILED"
+global EV_REPROCESS_CLICK := "EV_REPROCESS_CLICK", EV_REPROCESS_DONE := "EV_REPROCESS_DONE"
+global EV_REPROCESS_FAILED := "EV_REPROCESS_FAILED"
+global G_DeskPythonPath := "fake-python"
+global G_DeskScriptPath := "fake-desk.py"
+global G_LastControllerError := ""
+global G_CliCount := 0
+global G_Modals := []
+
+global G_FSM_TRANSITIONS := Map(
+    FSM_IDLE, Map(
+        {spec["start_ev"]}, {{ nextState: {spec["state"]}, apply: "{spec["start_apply"]}", io: "{spec["start_io"]}" }}
+    ),
+    {spec["state"]}, Map(
+        {spec["fail_ev"]}, {{ nextState: FSM_IDLE, apply: "{spec["fail_apply"]}", io: "{spec["fail_io"]}" }}
+    )
+)
+
+class FakeBrowser {{
+    captureSaveSnapshot() {{
+        return '[{{"row_id":0,"sentence_idx":1,"token_order":0,"column":"WordSource","value":"Heim"}}]'
+    }}
+    abortSaveSnapshot() {{
+    }}
+    startPolling() {{
+    }}
+}}
+LayoutButtons(*) {{
+}}
+WatchFile(*) {{
+}}
+WorkerWatchdogTimeout(*) {{
+}}
+B64Decode(val) {{
+    return val
+}}
+KardenMsgBox(text, title := "Kardenwort", opts := "") {{
+    global G_Modals
+    G_Modals.Push({{ text: String(text), title: String(title), opts: String(opts) }})
+    return "OK"
+}}
+RunSilent(cmd, &out, &err) {{
+    global G_CliCount
+    G_CliCount += 1
+    out := ""
+    err := "offline cli disk error"
+    return {cli_exit_code}
+}}
+
+g := {{
+    TextMode: "multi",
+    Title: "",
+    CurrentStatusText: "",
+    TimerWorkerWatchdog: "",
+    wb: {{document: {{parentWindow: FakeBrowser()}}}},
+    ZID: "20261228153324",
+    Lang: "de",
+    TsvPath: A_Temp "\\unused.tsv"
+}}
+FsmInit(g)
+g.FsmState := FSM_IDLE
+g.FsmMemory["IsDirty"] := {"true" if action == "save" else "false"}
+g.FsmMemory["LastError"] := "stale prior error"
+FsmDispatch(g, {spec["start_ev"]}, {start_payload})
+
+modalsJson := "["
+for idx, m in G_Modals {{
+    modalsJson .= (idx > 1 ? "," : "")
+        . '{{"text":' JSON_Stringify(m.text)
+        . ',"title":' JSON_Stringify(m.title)
+        . ',"opts":' JSON_Stringify(m.opts) '}}'
+}}
+modalsJson .= "]"
+
+res := '{{"cli":' G_CliCount
+    . ',"fsm_state":' JSON_Stringify(g.FsmState)
+    . ',"status_text":' JSON_Stringify(g.CurrentStatusText)
+    . ',"title":' JSON_Stringify(g.Title)
+    . ',"last_error":' JSON_Stringify(g.FsmMemory.Get("LastError", ""))
+    . ',"last_outcome":' JSON_Stringify(g.FsmMemory.Get("LastDeliveryOutcome", ""))
+    . ',"modals":' modalsJson '}}'
+try FileDelete("{out_file}")
+FileAppend(res, "{out_file}", "UTF-8-RAW")
+ExitApp(0)
+""" + "\n" + jp_text + "\n" + extracted
+
+    script = case_dir / "d13_failed_io_probe.ahk"
+    script.write_text(harness, encoding="utf-8")
+    env = dict(os.environ)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    proc = subprocess.run(
+        [str(ahk_env.exe), "/ErrorStdOut", str(script)],
+        cwd=str(temp_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    parsed = json.loads(out_file.read_text(encoding="utf-8"))
+    parsed["leftover_tmp"] = sorted(p.name for p in temp_dir.glob("karden_*"))
+    return parsed
+
+
+@pytest.mark.parametrize("action", ["save", "export", "retext", "reword"])
+def test_ahk_save_admission_d13_failed_io_preserves_refused_and_uncertain_feedback(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+    action: str,
+) -> None:
+    """Real Action*FailedIO + UpdateStatus + UpdateButtonState preserve refused/uncertain status & modal text."""
+    spec = _D13_FAILED_IO_SPECS[action]
+    mode_state: dict[str, Any] = {"mode": "409", "release": threading.Event(), "received": 0}
+
+    class _FailedIoHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            mode_state["received"] += 1
+            mode = mode_state["mode"]
+            if mode == "timeout_committed":
+                mode_state["release"].wait(7.0)
+                return
+            if mode == "200_empty_obj":
+                body = b"{}"
+                self.send_response(200)
+            elif mode == "200_missing_session_zid":
+                body = b'{"status":"success"}'
+                self.send_response(200)
+            else:
+                body = json.dumps(
+                    {"status": "error", "error_code": "ROW_STALE", "message": "stale target"}
+                ).encode("utf-8")
+                self.send_response(409)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(_FailedIoHandler)
+    server.start()
+    try:
+        # 1. Refused (HTTP 409 ROW_STALE): preserves refused status, LastError, and refusal modal
+        mode_state["mode"] = "409"
+        mode_state["received"] = 0
+        ref = _d13_run_real_fsm_failed_io_probe(
+            ahk_env, tmp_path / f"{action}_refused", action=action, port=server.server_port
+        )
+        assert mode_state["received"] == 1 and ref["cli"] == 0, (action, ref)
+        assert ref["fsm_state"] == "IDLE" and ref["last_outcome"] == "refused", (action, ref)
+        assert ref["status_text"] == spec["refused_status"], (action, ref)
+        assert ref["title"].endswith(" - " + spec["refused_status"]), (action, ref)
+        assert spec["def_fail_status"] not in ref["status_text"], (action, ref)
+        assert "refused" in ref["last_error"].lower() and "HTTP 409 ROW_STALE" in ref["last_error"], (action, ref)
+        assert "stale target" in ref["last_error"], (action, ref)
+        assert len(ref["modals"]) == 1, (action, ref)
+        assert "Refused" in ref["modals"][0]["title"] and ref["modals"][0]["opts"] == "48", (action, ref)
+        assert "HTTP 409 ROW_STALE" in ref["modals"][0]["text"] and "stale target" in ref["modals"][0]["text"], ref
+        assert spec["bad_modal_prefix"] not in ref["modals"][0]["text"], (action, ref)
+        assert ref["leftover_tmp"] == [], (action, ref)
+
+        # 2. Uncertain (timeout + unusable HTTP 200 + Save missing session_zid)
+        unc_modes = ["timeout_committed", "200_empty_obj"]
+        if action == "save":
+            unc_modes.append("200_missing_session_zid")
+        for unc_mode in unc_modes:
+            mode_state["mode"] = unc_mode
+            mode_state["received"] = 0
+            mode_state["release"].clear()
+            try:
+                unc = _d13_run_real_fsm_failed_io_probe(
+                    ahk_env, tmp_path / f"{action}_{unc_mode}", action=action, port=server.server_port
+                )
+            finally:
+                mode_state["release"].set()
+            assert mode_state["received"] == 1 and unc["cli"] == 0, (action, unc_mode, unc)
+            assert unc["fsm_state"] == "IDLE" and unc["last_outcome"] == "uncertain", (action, unc_mode, unc)
+            assert "uncertain" in unc["status_text"].lower() and "verify" in unc["status_text"].lower(), unc
+            assert spec["def_fail_status"] not in unc["status_text"], (action, unc_mode, unc)
+            assert spec["def_fail_status"] not in unc["title"], (action, unc_mode, unc)
+            assert "uncertain" in unc["last_error"].lower(), (action, unc_mode, unc)
+            assert len(unc["modals"]) == 1, (action, unc_mode, unc)
+            assert "Warning" in unc["modals"][0]["title"] and unc["modals"][0]["opts"] == "48", unc
+            assert "uncertain" in unc["modals"][0]["text"].lower(), (action, unc_mode, unc)
+            assert spec["bad_modal_prefix"] not in unc["modals"][0]["text"], (action, unc_mode, unc)
+            assert unc["leftover_tmp"] == [], (action, unc_mode, unc)
+    finally:
+        mode_state["release"].set()
+        server.server_close()
+
+    # 3. Genuine definite failure (proven offline + CLI exit 1) preserves definite failure text
+    off = _d13_run_real_fsm_failed_io_probe(
+        ahk_env,
+        tmp_path / f"{action}_offline_fail",
+        action=action,
+        port=_d13_unused_loopback_port(),
+        cli_exit_code=1,
+    )
+    assert off["cli"] == 1 and off["fsm_state"] == "IDLE" and off["last_outcome"] == "offline", (action, off)
+    assert off["status_text"] == spec["def_fail_status"], (action, off)
+    assert off["title"].endswith(" - " + spec["def_fail_status"]), (action, off)
+    assert off["leftover_tmp"] == [], (action, off)
+
+
+def _d13_run_save_ack_fsm_probe(
+    ahk_env: AhkEnv,
+    case_dir: Path,
+    *,
+    port: int,
+    ack_behavior: str,
+    pending_flags: dict[str, bool],
+    second_manual_save: bool = False,
+    token: str = AHK_TOKEN,
+) -> dict[str, Any]:
+    case_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = case_dir / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+    needed = (
+        "FormatHttpHost",
+        "BuildEndpointBaseUrl",
+        "SanitizeDiagnostic",
+        "ResolveControllerEndpoint",
+        "_ExtractHttpErrorCode",
+        "JSON_Stringify",
+        "SendControllerRequest",
+        "FsmInit",
+        "FsmDispatch",
+        "FsmLog",
+        "UpdateStatus",
+        "UpdateButtonState",
+        "ActionSaveStartGuard",
+        "ActionSaveStartApply",
+        "ActionSaveStartIO",
+        "ActionSaveSuccessApply",
+        "ActionSaveSuccessIO",
+        "ActionSaveFailedApply",
+        "ActionSaveFailedIO",
+    )
+    extracted = "\n".join(_extract_ahk_function(ahk_env.source, fn) for fn in needed if f"\n{fn}(" in ahk_env.source)
+    out_file = case_dir / "save_ack_result.json"
+
+    pending_init = "\n".join(
+        f'g.FsmMemory["{k}"] := {"true" if v else "false"}' for k, v in pending_flags.items()
+    )
+    second_call = 'FsmDispatch(g, EV_SAVE_CLICK)' if second_manual_save else ""
+
+    harness = f"""#Requires AutoHotkey v2.0
+#NoTrayIcon
+#SingleInstance Off
+global G_ServerHost := "127.0.0.1"
+global G_ServerPort := {port}
+global G_ControllerPort := {port}
+global G_ServerApiKey := "{token}"
+global G_FsmTestMode := false
+global G_FsmDispatching := false
+global FSM_LOADING := "LOADING", FSM_IDLE := "IDLE", FSM_SAVING := "SAVING"
+global FSM_RELOADING := "RELOADING", FSM_REPROCESSING := "REPROCESSING"
+global FSM_RETEXTING := "RETEXTING", FSM_EXPORTING := "EXPORTING"
+global FSM_CLOSING := "CLOSING", FSM_ERROR := "ERROR"
+global EV_SAVE_CLICK := "EV_SAVE_CLICK", EV_SAVE_SUCCESS := "EV_SAVE_SUCCESS", EV_SAVE_FAILED := "EV_SAVE_FAILED"
+global G_DeskPythonPath := "fake-python"
+global G_DeskScriptPath := "fake-desk.py"
+global G_LastControllerError := ""
+global G_CliCount := 0
+global G_CaptureCount := 0
+global G_AckCount := 0
+global G_AbortCount := 0
+global G_CloseCalls := 0, G_ExportCalls := 0, G_RetextCalls := 0, G_ReprocessCalls := 0, G_UpdateCalls := 0
+global G_Modals := []
+
+global G_FSM_TRANSITIONS := Map(
+    FSM_IDLE, Map(
+        EV_SAVE_CLICK, {{ nextState: FSM_SAVING, guard: "ActionSaveStartGuard", apply: "ActionSaveStartApply",
+            io: "ActionSaveStartIO" }}
+    ),
+    FSM_SAVING, Map(
+        EV_SAVE_SUCCESS, {{ nextState: FSM_IDLE, apply: "ActionSaveSuccessApply", io: "ActionSaveSuccessIO" }},
+        EV_SAVE_FAILED, {{ nextState: FSM_IDLE, apply: "ActionSaveFailedApply", io: "ActionSaveFailedIO" }}
+    )
+)
+
+class FakeBrowser {{
+    __New(behavior) {{
+        this._behavior := behavior
+        this._dirty := true
+    }}
+    isDirty() {{
+        return this._dirty
+    }}
+    captureSaveSnapshot() {{
+        global G_CaptureCount
+        G_CaptureCount += 1
+        return '[{{"row_id":0,"sentence_idx":1,"token_order":0,"column":"WordSource","value":"Heim"}}]'
+    }}
+    abortSaveSnapshot() {{
+        global G_AbortCount
+        G_AbortCount += 1
+    }}
+    acknowledgeSaveSnapshot(snap, resp := "") {{
+        global G_AckCount
+        G_AckCount += 1
+        if (this._behavior == "throw") {{
+            throw Error("Native save confirmation mismatch; changes retained")
+        }}
+        if (this._behavior == "throw_then_ok") {{
+            if (G_AckCount == 1) {{
+                throw Error("Native save confirmation mismatch; changes retained")
+            }}
+            this._dirty := false
+            return false
+        }}
+        if (this._behavior == "dirty_then_clean") {{
+            if (G_AckCount == 1) {{
+                return true
+            }}
+            this._dirty := false
+            return false
+        }}
+        this._dirty := false
+        return false
+    }}
+}}
+LayoutButtons(*) {{
+}}
+B64Decode(val) {{
+    return val
+}}
+ActionCloseIO(*) {{
+    global G_CloseCalls
+    G_CloseCalls += 1
+}}
+ActionExportStartIO(*) {{
+    global G_ExportCalls
+    G_ExportCalls += 1
+}}
+ActionRetextStartIO(*) {{
+    global G_RetextCalls
+    G_RetextCalls += 1
+}}
+ActionReprocessStartIO(*) {{
+    global G_ReprocessCalls
+    G_ReprocessCalls += 1
+}}
+ActionUpdateClickIO(*) {{
+    global G_UpdateCalls
+    G_UpdateCalls += 1
+}}
+KardenMsgBox(text, title := "Kardenwort", opts := "") {{
+    global G_Modals
+    G_Modals.Push({{ text: String(text), title: String(title), opts: String(opts) }})
+    return "OK"
+}}
+RunSilent(cmd, &out, &err) {{
+    global G_CliCount
+    G_CliCount += 1
+    out := ""
+    err := "cli unexpected"
+    return 1
+}}
+
+g := {{
+    TextMode: "multi",
+    Title: "",
+    CurrentStatusText: "",
+    wb: {{document: {{parentWindow: FakeBrowser("{ack_behavior}")}}}},
+    ZID: "20261228153324",
+    Lang: "de",
+    TsvPath: A_Temp "\\unused.tsv"
+}}
+FsmInit(g)
+g.FsmState := FSM_IDLE
+g.FsmMemory["IsDirty"] := true
+{pending_init}
+FsmDispatch(g, EV_SAVE_CLICK)
+firstAckFailed := g.FsmMemory.Get("SaveAckFailed", false) ? 1 : 0
+firstOutcome := g.FsmMemory.Get("LastDeliveryOutcome", "")
+firstStatus := g.CurrentStatusText
+firstCaptureCount := G_CaptureCount
+{second_call}
+
+modalsJson := "["
+for idx, m in G_Modals {{
+    modalsJson .= (idx > 1 ? "," : "")
+        . '{{"text":' JSON_Stringify(m.text)
+        . ',"title":' JSON_Stringify(m.title)
+        . ',"opts":' JSON_Stringify(m.opts) '}}'
+}}
+modalsJson .= "]"
+
+logJson := "["
+if (g.HasOwnProp("StatusLog")) {{
+    for idx, entry in g.StatusLog {{
+        logJson .= (idx > 1 ? "," : "") JSON_Stringify(entry)
+    }}
+}}
+logJson .= "]"
+
+res := '{{"cli":' G_CliCount
+    . ',"capture_count":' G_CaptureCount
+    . ',"first_capture_count":' firstCaptureCount
+    . ',"ack_count":' G_AckCount
+    . ',"abort_count":' G_AbortCount
+    . ',"fsm_state":' JSON_Stringify(g.FsmState)
+    . ',"is_dirty":' (g.FsmMemory.Get("IsDirty", false) ? "true" : "false")
+    . ',"save_ack_failed":' (g.FsmMemory.Get("SaveAckFailed", false) ? "true" : "false")
+    . ',"first_ack_failed":' (firstAckFailed ? "true" : "false")
+    . ',"first_outcome":' JSON_Stringify(firstOutcome)
+    . ',"first_status":' JSON_Stringify(firstStatus)
+    . ',"last_outcome":' JSON_Stringify(g.FsmMemory.Get("LastDeliveryOutcome", ""))
+    . ',"last_error":' JSON_Stringify(g.FsmMemory.Get("LastError", ""))
+    . ',"status_text":' JSON_Stringify(g.CurrentStatusText)
+    . ',"title":' JSON_Stringify(g.Title)
+    . ',"pending":{{'
+        . '"PendingClose":' (g.FsmMemory.Get("PendingClose", false) ? "true" : "false")
+        . ',"PendingExport":' (g.FsmMemory.Get("PendingExport", false) ? "true" : "false")
+        . ',"PendingRetext":' (g.FsmMemory.Get("PendingRetext", false) ? "true" : "false")
+        . ',"PendingReprocess":' (g.FsmMemory.Get("PendingReprocess", false) ? "true" : "false")
+        . ',"PendingUpdate":' (g.FsmMemory.Get("PendingUpdate", false) ? "true" : "false")
+        . ',"PendingFocus":' (g.FsmMemory.Get("PendingFocus", false) ? "true" : "false")
+    . '}}'
+    . ',"chained":{{'
+        . '"close":' G_CloseCalls
+        . ',"export":' G_ExportCalls
+        . ',"retext":' G_RetextCalls
+        . ',"reprocess":' G_ReprocessCalls
+        . ',"update":' G_UpdateCalls
+    . '}}'
+    . ',"modals":' modalsJson
+    . ',"status_log":' logJson '}}'
+try FileDelete("{out_file}")
+FileAppend(res, "{out_file}", "UTF-8-RAW")
+ExitApp(0)
+""" + "\n" + jp_text + "\n" + extracted
+
+    script = case_dir / "d13_save_ack_probe.ahk"
+    script.write_text(harness, encoding="utf-8")
+    env = dict(os.environ)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    proc = subprocess.run(
+        [str(ahk_env.exe), "/ErrorStdOut", str(script)],
+        cwd=str(temp_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return json.loads(out_file.read_text(encoding="utf-8"))
+
+
+def test_ahk_save_admission_d13_save_ack_failure_halts_pending_and_forbids_retry(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+) -> None:
+    """Real ActionSaveSuccessApply -> ActionSaveSuccessIO: ack throw halts Pending* with 0 EV_SAVE_CLICK retries."""
+    reply_state: dict[str, Any] = {
+        "body": b'{"status":"success","session_zid":"20261228153324","fingerprint":"fp-ack"}',
+        "received": 0,
+    }
+
+    class _SaveAckHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            reply_state["received"] += 1
+            body = reply_state["body"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(_SaveAckHandler)
+    server.start()
+    try:
+        all_pending = {
+            "PendingClose": True,
+            "PendingExport": True,
+            "PendingRetext": True,
+            "PendingReprocess": True,
+            "PendingUpdate": True,
+            "PendingFocus": True,
+        }
+
+        # 1. acknowledgeSaveSnapshot throws with Pending* set -> 0 auto-retries, 0 chained actions, status preserved
+        reply_state["received"] = 0
+        obs_throw = _d13_run_save_ack_fsm_probe(
+            ahk_env,
+            tmp_path / "save_ack_throw",
+            port=server.server_port,
+            ack_behavior="throw",
+            pending_flags=all_pending,
+        )
+        assert reply_state["received"] == 1 and obs_throw["capture_count"] == 1, obs_throw
+        assert obs_throw["ack_count"] == 1 and obs_throw["cli"] == 0, obs_throw
+        assert obs_throw["fsm_state"] == "IDLE" and obs_throw["is_dirty"] is True, obs_throw
+        assert obs_throw["save_ack_failed"] is True and obs_throw["last_outcome"] == "uncertain", obs_throw
+        assert obs_throw["status_text"] == "Save acknowledgment failed; changes retained", obs_throw
+        assert obs_throw["title"].endswith(" - Save acknowledgment failed; changes retained"), obs_throw
+        assert all("Submitted changes saved" not in entry for entry in obs_throw["status_log"]), obs_throw
+        assert not any(obs_throw["pending"].values()), obs_throw
+        assert obs_throw["chained"] == {"close": 0, "export": 0, "retext": 0, "reprocess": 0, "update": 0}, obs_throw
+        assert "Native save confirmation mismatch" in obs_throw["last_error"], obs_throw
+        assert len(obs_throw["modals"]) == 1 and "Warning" in obs_throw["modals"][0]["title"], obs_throw
+        assert "Native save confirmation mismatch" in obs_throw["modals"][0]["text"], obs_throw
+
+        # 2. Fresh manual Save after failed ack cleanly resets SaveAckFailed and completes
+        reply_state["received"] = 0
+        obs_reset = _d13_run_save_ack_fsm_probe(
+            ahk_env,
+            tmp_path / "save_ack_reset",
+            port=server.server_port,
+            ack_behavior="throw_then_ok",
+            pending_flags={"PendingExport": True},
+            second_manual_save=True,
+        )
+        assert obs_reset["first_capture_count"] == 1 and obs_reset["first_ack_failed"] is True, obs_reset
+        assert obs_reset["first_outcome"] == "uncertain", obs_reset
+        assert obs_reset["first_status"] == "Save acknowledgment failed; changes retained", obs_reset
+        assert reply_state["received"] == 2 and obs_reset["capture_count"] == 2 and obs_reset["ack_count"] == 2
+        assert obs_reset["save_ack_failed"] is False and obs_reset["last_outcome"] == "ok", obs_reset
+        assert obs_reset["is_dirty"] is False and obs_reset["last_error"] == "", obs_reset
+        assert obs_reset["chained"]["export"] == 0 and obs_reset["chained"]["update"] == 1, obs_reset
+
+        # 3. HTTP 200 missing session_zid rejected in ActionSaveStartIO before EV_SAVE_SUCCESS
+        reply_state["body"] = b'{"status":"success"}'
+        reply_state["received"] = 0
+        obs_missing = _d13_run_save_ack_fsm_probe(
+            ahk_env,
+            tmp_path / "save_missing_session_zid",
+            port=server.server_port,
+            ack_behavior="throw",
+            pending_flags={"PendingClose": True, "PendingExport": True},
+        )
+        assert reply_state["received"] == 1 and obs_missing["ack_count"] == 0 and obs_missing["abort_count"] == 1
+        assert obs_missing["cli"] == 0 and obs_missing["fsm_state"] == "IDLE", obs_missing
+        assert obs_missing["last_outcome"] == "uncertain", obs_missing
+        assert obs_missing["status_text"] == "Save outcome uncertain; verify state before retrying", obs_missing
+        assert not any(obs_missing["pending"].values()), obs_missing
+        assert obs_missing["chained"] == {"close": 0, "export": 0, "retext": 0, "reprocess": 0, "update": 0}
+        assert len(obs_missing["modals"]) == 1 and "Warning" in obs_missing["modals"][0]["title"], obs_missing
+
+        # 4. Control: genuine newer edits (ack returns true) still chain PendingClose cleanly
+        reply_state["body"] = b'{"status":"success","session_zid":"20261228153324","fingerprint":"fp-ack-2"}'
+        reply_state["received"] = 0
+        obs_ctrl = _d13_run_save_ack_fsm_probe(
+            ahk_env,
+            tmp_path / "save_ack_newer_edits_ctrl",
+            port=server.server_port,
+            ack_behavior="dirty_then_clean",
+            pending_flags={"PendingClose": True},
+        )
+        assert reply_state["received"] == 2 and obs_ctrl["capture_count"] == 2 and obs_ctrl["ack_count"] == 2
+        assert obs_ctrl["save_ack_failed"] is False and obs_ctrl["is_dirty"] is False, obs_ctrl
+        assert obs_ctrl["chained"]["close"] == 1, obs_ctrl
+        assert any("Submitted changes saved; newer changes remain pending" in s for s in obs_ctrl["status_log"])
+    finally:
+        server.server_close()
