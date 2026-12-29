@@ -1,6 +1,7 @@
 """Canonical native AutoHotkey v2 E5 suite: tray startup, language hotkey, WM_COPYDATA IPC, and SQLite bridge."""
 from __future__ import annotations
 
+import base64
 from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
@@ -1975,6 +1976,7 @@ def _d13_run_native_action_probe(
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    b64_lib = ahk_env.native_script.parents[1] / "Lib" / "B64Util.ahk"
     jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
     needed = (
         "FormatHttpHost",
@@ -1992,6 +1994,7 @@ def _d13_run_native_action_probe(
     harness = f"""#Requires AutoHotkey v2.0
 #NoTrayIcon
 #SingleInstance Off
+#Include "{b64_lib}"
 global G_ServerHost := "127.0.0.1"
 global G_ServerPort := {port}
 global G_ControllerPort := {port}
@@ -2014,6 +2017,7 @@ global G_LastCliCmd := ""
 global G_Events := []
 global G_LastPayloadStatus := ""
 global G_LastPayloadAsync := -1
+global G_LastPayloadResp := ""
 global G_MsgBoxCount := 0
 
 class FakeBrowser {{
@@ -2033,11 +2037,8 @@ KardenMsgBox(*) {{
     global G_MsgBoxCount
     G_MsgBoxCount += 1
 }}
-B64Decode(val) {{
-    return val
-}}
 FsmDispatch(g, ev, payload := 0) {{
-    global G_Events, G_LastPayloadStatus, G_LastPayloadAsync
+    global G_Events, G_LastPayloadStatus, G_LastPayloadAsync, G_LastPayloadResp
     G_Events.Push(ev)
     if (payload is Map) {{
         if payload.Has("status")
@@ -2047,13 +2048,16 @@ FsmDispatch(g, ev, payload := 0) {{
             G_LastPayloadStatus := String(payload.status)
         if payload.HasProp("isAsync")
             G_LastPayloadAsync := payload.isAsync ? 1 : 0
+        if payload.HasProp("response")
+            G_LastPayloadResp := String(payload.response)
     }}
 }}
 RunSilent(cmd, &out, &err) {{
     global G_CliCount, G_LastCliCmd
     G_CliCount += 1
     G_LastCliCmd := cmd
-    out := '{{"status":"success","message":"offline-cli-ok","delivery_state":"favorites_saved","exported_count":1}}'
+    out := '{{"status":"success","session_zid":"20261228153324","fingerprint":"fp-cli",'
+        . '"message":"offline-cli-ok","delivery_state":"favorites_saved","exported_count":1}}'
     err := "CLI boundary counted only"
     return {cli_exit_code}
 }}
@@ -2083,6 +2087,7 @@ res := '{{"cli":' G_CliCount
     . ',"events":' JSON_Stringify(evJoined)
     . ',"payload_status":' JSON_Stringify(G_LastPayloadStatus)
     . ',"payload_async":' G_LastPayloadAsync
+    . ',"payload_response":' JSON_Stringify(G_LastPayloadResp)
     . ',"last_cli_cmd":' JSON_Stringify(G_LastCliCmd)
     . ',"diag":' JSON_Stringify(G_LastControllerError)
     . ',"msgbox":' G_MsgBoxCount '}}'
@@ -2240,8 +2245,28 @@ def test_ahk_save_admission_d13_valid_200_and_proven_offline_controls(
                 ahk_env, tmp_path / "export_200_async", action="export", port=server.server_port
             )
             assert res_async["cli"] == 0 and res_async["events"] == spec["ok_event"], res_async
-            assert res_async["payload_async"] == 1, res_async
+            assert res_async["payload_async"] == 1 and res_async["payload_status"] == "started", res_async
             assert res_async["leftover_tmp"] == [], res_async
+
+            for sync_state in ("import_complete", "ready"):
+                reply_state["body"] = json.dumps(
+                    {
+                        "status": "success",
+                        "session_zid": "20261228153324",
+                        "delivery_state": sync_state,
+                        "exported_count": 1,
+                        "import_started": False,
+                    }
+                ).encode("utf-8")
+                res_sync = _d13_run_native_action_probe(
+                    ahk_env, tmp_path / f"export_200_{sync_state}", action="export", port=server.server_port
+                )
+                assert res_sync["cli"] == 0 and res_sync["events"] == spec["ok_event"], (sync_state, res_sync)
+                assert res_sync["payload_async"] == 0 and res_sync["payload_status"] == "success", (
+                    sync_state,
+                    res_sync,
+                )
+                assert res_sync["leftover_tmp"] == [], (sync_state, res_sync)
     finally:
         server.server_close()
 
@@ -2251,6 +2276,10 @@ def test_ahk_save_admission_d13_valid_200_and_proven_offline_controls(
         ahk_env, tmp_path / f"{action}_offline", action=action, port=closed_port, cli_exit_code=0
     )
     assert res_off["cli"] == 1, (action, res_off)
+    assert res_off["events"] == spec["ok_event"], (action, res_off)
+    if action == "save":
+        ack_obj = json.loads(res_off["payload_response"])
+        assert ack_obj["status"] == "success" and ack_obj["session_zid"] == "20261228153324", ack_obj
     assert spec["cli_subcmd"] in res_off["last_cli_cmd"], (action, res_off)
     assert res_off["leftover_tmp"] == [], (action, res_off)
 
@@ -2546,6 +2575,7 @@ def _d13_run_real_fsm_failed_io_probe(
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    b64_lib = ahk_env.native_script.parents[1] / "Lib" / "B64Util.ahk"
     jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
     needed = (
         "FormatHttpHost",
@@ -2572,6 +2602,7 @@ def _d13_run_real_fsm_failed_io_probe(
     harness = f"""#Requires AutoHotkey v2.0
 #NoTrayIcon
 #SingleInstance Off
+#Include "{b64_lib}"
 global G_ServerHost := "127.0.0.1"
 global G_ServerPort := {port}
 global G_ControllerPort := {port}
@@ -2616,9 +2647,6 @@ LayoutButtons(*) {{
 WatchFile(*) {{
 }}
 WorkerWatchdogTimeout(*) {{
-}}
-B64Decode(val) {{
-    return val
 }}
 KardenMsgBox(text, title := "Kardenwort", opts := "") {{
     global G_Modals
@@ -2803,13 +2831,18 @@ def _d13_run_save_ack_fsm_probe(
     pending_flags: dict[str, bool],
     second_manual_save: bool = False,
     token: str = AHK_TOKEN,
+    cli_exit_code: int = 1,
+    cli_stdout: str = "",
 ) -> dict[str, Any]:
     case_dir.mkdir(parents=True, exist_ok=True)
     temp_dir = case_dir / "temp"
     temp_dir.mkdir(parents=True, exist_ok=True)
 
     json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    b64_lib = ahk_env.native_script.parents[1] / "Lib" / "B64Util.ahk"
     jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+    cli_out_file = case_dir / "cli_stdout.txt"
+    cli_out_file.write_text(cli_stdout, encoding="utf-8")
     needed = (
         "FormatHttpHost",
         "BuildEndpointBaseUrl",
@@ -2842,6 +2875,7 @@ def _d13_run_save_ack_fsm_probe(
     harness = f"""#Requires AutoHotkey v2.0
 #NoTrayIcon
 #SingleInstance Off
+#Include "{b64_lib}"
 global G_ServerHost := "127.0.0.1"
 global G_ServerPort := {port}
 global G_ControllerPort := {port}
@@ -2860,6 +2894,7 @@ global G_CliCount := 0
 global G_CaptureCount := 0
 global G_AckCount := 0
 global G_AbortCount := 0
+global G_LastAckResponse := ""
 global G_CloseCalls := 0, G_ExportCalls := 0, G_RetextCalls := 0, G_ReprocessCalls := 0, G_UpdateCalls := 0
 global G_Modals := []
 
@@ -2892,8 +2927,30 @@ class FakeBrowser {{
         G_AbortCount += 1
     }}
     acknowledgeSaveSnapshot(snap, resp := "") {{
-        global G_AckCount
+        global G_AckCount, G_LastAckResponse
         G_AckCount += 1
+        G_LastAckResponse := String(resp)
+        if (this._behavior == "validate_response") {{
+            if (resp == "") {{
+                throw Error("Native save confirmation missing; changes retained")
+            }}
+            try {{
+                parsedResp := JsonParse(resp)
+            }} catch {{
+                throw Error("Native save confirmation invalid; changes retained")
+            }}
+            if !(parsedResp is Map && parsedResp.Has("status") && JsonIsString(parsedResp["status"])
+                && parsedResp["status"] == "success") {{
+                throw Error("Native save failed; changes retained")
+            }}
+            inner := (parsedResp.Has("data") && (parsedResp["data"] is Map)) ? parsedResp["data"] : parsedResp
+            if !(inner.Has("session_zid") && JsonIsString(inner["session_zid"])
+                && inner["session_zid"] == "20261228153324") {{
+                throw Error("Native save confirmation mismatch; changes retained")
+            }}
+            this._dirty := false
+            return false
+        }}
         if (this._behavior == "throw") {{
             throw Error("Native save confirmation mismatch; changes retained")
         }}
@@ -2916,9 +2973,6 @@ class FakeBrowser {{
     }}
 }}
 LayoutButtons(*) {{
-}}
-B64Decode(val) {{
-    return val
 }}
 ActionCloseIO(*) {{
     global G_CloseCalls
@@ -2948,9 +3002,9 @@ KardenMsgBox(text, title := "Kardenwort", opts := "") {{
 RunSilent(cmd, &out, &err) {{
     global G_CliCount
     G_CliCount += 1
-    out := ""
-    err := "cli unexpected"
-    return 1
+    out := FileRead("{cli_out_file}", "UTF-8-RAW")
+    err := "cli stderr"
+    return {cli_exit_code}
 }}
 
 g := {{
@@ -2995,6 +3049,7 @@ res := '{{"cli":' G_CliCount
     . ',"first_capture_count":' firstCaptureCount
     . ',"ack_count":' G_AckCount
     . ',"abort_count":' G_AbortCount
+    . ',"last_ack_response":' JSON_Stringify(G_LastAckResponse)
     . ',"fsm_state":' JSON_Stringify(g.FsmState)
     . ',"is_dirty":' (g.FsmMemory.Get("IsDirty", false) ? "true" : "false")
     . ',"save_ack_failed":' (g.FsmMemory.Get("SaveAckFailed", false) ? "true" : "false")
@@ -3042,7 +3097,9 @@ ExitApp(0)
         timeout=15,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    return json.loads(out_file.read_text(encoding="utf-8"))
+    parsed = json.loads(out_file.read_text(encoding="utf-8"))
+    parsed["leftover_tmp"] = sorted(p.name for p in temp_dir.glob("karden_*"))
+    return parsed
 
 
 def test_ahk_save_admission_d13_save_ack_failure_halts_pending_and_forbids_retry(
@@ -3157,3 +3214,449 @@ def test_ahk_save_admission_d13_save_ack_failure_halts_pending_and_forbids_retry
         assert any("Submitted changes saved; newer changes remain pending" in s for s in obs_ctrl["status_log"])
     finally:
         server.server_close()
+
+
+def test_ahk_save_admission_d13_offline_cli_save_plain_json_ack_and_malformed_controls(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+) -> None:
+    """Real B64Util.ahk + FSM: offline cmd_edit_save plain JSON acknowledges cleanly; empty/malformed fails closed."""
+    closed_port = _d13_unused_loopback_port()
+
+    # 1. Plain JSON cmd_edit_save stdout passes intact through ActionSaveStartIO -> acknowledgeSaveSnapshot
+    plain_json = '{"status":"success","session_zid":"20261228153324","fingerprint":"fp-cli"}\r\n'
+    obs_ok = _d13_run_save_ack_fsm_probe(
+        ahk_env,
+        tmp_path / "offline_cli_plain_json",
+        port=closed_port,
+        ack_behavior="validate_response",
+        pending_flags={},
+        cli_exit_code=0,
+        cli_stdout=plain_json,
+    )
+    assert obs_ok["cli"] == 1 and obs_ok["capture_count"] == 1 and obs_ok["ack_count"] == 1, obs_ok
+    assert obs_ok["abort_count"] == 0 and obs_ok["is_dirty"] is False and obs_ok["save_ack_failed"] is False, obs_ok
+    assert obs_ok["last_outcome"] == "ok" and obs_ok["last_error"] == "", obs_ok
+    assert obs_ok["chained"]["update"] == 1 and obs_ok["modals"] == [] and obs_ok["leftover_tmp"] == [], obs_ok
+    parsed_ack = json.loads(obs_ok["last_ack_response"])
+    assert parsed_ack == {"status": "success", "session_zid": "20261228153324", "fingerprint": "fp-cli"}, parsed_ack
+
+    # 2. Backward-compat control: Base64-encoded JSON decodes via real Lib\B64Util.ahk and acknowledges cleanly
+    b64_json = base64.b64encode(
+        b'{"status":"success","session_zid":"20261228153324","fingerprint":"fp-b64"}'
+    ).decode("ascii")
+    obs_b64 = _d13_run_save_ack_fsm_probe(
+        ahk_env,
+        tmp_path / "offline_cli_b64_json",
+        port=closed_port,
+        ack_behavior="validate_response",
+        pending_flags={},
+        cli_exit_code=0,
+        cli_stdout=b64_json + "\n",
+    )
+    assert obs_b64["cli"] == 1 and obs_b64["ack_count"] == 1 and obs_b64["is_dirty"] is False, obs_b64
+    assert obs_b64["save_ack_failed"] is False and obs_b64["last_outcome"] == "ok", obs_b64
+    assert json.loads(obs_b64["last_ack_response"])["fingerprint"] == "fp-b64", obs_b64
+    assert obs_b64["leftover_tmp"] == [], obs_b64
+
+    # 3. Negative controls: CLI exits 0 with empty/whitespace/malformed/mismatched stdout -> fail closed, 0 auto-retry
+    bad_cases = (
+        ("empty", ""),
+        ("whitespace", "   \r\n\t  "),
+        ("malformed", "<html>not-json</html>"),
+        ("empty_obj", "{}"),
+        ("missing_zid", '{"status":"success"}'),
+        ("wrong_zid", '{"status":"success","session_zid":"foreign-zid"}'),
+        ("error_status", '{"status":"error","session_zid":"20261228153324"}'),
+    )
+    for label, bad_stdout in bad_cases:
+        obs_bad = _d13_run_save_ack_fsm_probe(
+            ahk_env,
+            tmp_path / f"offline_cli_bad_{label}",
+            port=closed_port,
+            ack_behavior="validate_response",
+            pending_flags={"PendingClose": True, "PendingExport": True},
+            cli_exit_code=0,
+            cli_stdout=bad_stdout,
+        )
+        assert obs_bad["cli"] == 1 and obs_bad["capture_count"] == 1, (label, obs_bad)
+        assert obs_bad["ack_count"] == 0 and obs_bad["abort_count"] == 1, (label, obs_bad)
+        assert obs_bad["fsm_state"] == "IDLE" and obs_bad["is_dirty"] is True, (label, obs_bad)
+        assert obs_bad["last_outcome"] == "uncertain", (label, obs_bad)
+        assert obs_bad["status_text"] == "Save outcome uncertain; verify state before retrying", (label, obs_bad)
+        assert not any(obs_bad["pending"].values()), (label, obs_bad)
+        assert obs_bad["chained"] == {"close": 0, "export": 0, "retext": 0, "reprocess": 0, "update": 0}, obs_bad
+        assert len(obs_bad["modals"]) == 1 and "Warning" in obs_bad["modals"][0]["title"], (label, obs_bad)
+        assert obs_bad["modals"][0]["opts"] == "48" and obs_bad["leftover_tmp"] == [], (label, obs_bad)
+
+    # 4. Defense-in-depth: valid plain JSON CLI stdout + acknowledgeSaveSnapshot throw -> SaveAckFailed, 0 auto-retry
+    obs_ack_err = _d13_run_save_ack_fsm_probe(
+        ahk_env,
+        tmp_path / "offline_cli_ack_throw",
+        port=closed_port,
+        ack_behavior="throw",
+        pending_flags={"PendingClose": True, "PendingExport": True},
+        cli_exit_code=0,
+        cli_stdout=plain_json,
+    )
+    assert obs_ack_err["cli"] == 1 and obs_ack_err["capture_count"] == 1 and obs_ack_err["ack_count"] == 1
+    assert obs_ack_err["is_dirty"] is True and obs_ack_err["save_ack_failed"] is True, obs_ack_err
+    assert obs_ack_err["last_outcome"] == "uncertain", obs_ack_err
+    assert obs_ack_err["status_text"] == "Save acknowledgment failed; changes retained", obs_ack_err
+    assert not any(obs_ack_err["pending"].values()), obs_ack_err
+    assert obs_ack_err["chained"] == {"close": 0, "export": 0, "retext": 0, "reprocess": 0, "update": 0}, obs_ack_err
+    assert len(obs_ack_err["modals"]) == 1 and "Warning" in obs_ack_err["modals"][0]["title"], obs_ack_err
+    assert obs_ack_err["leftover_tmp"] == [], obs_ack_err
+
+
+_D13_DONE_IO_SPECS: dict[str, dict[str, str]] = {
+    "export": {
+        "state": "FSM_EXPORTING",
+        "start_ev": "EV_EXPORT_CLICK",
+        "done_ev": "EV_EXPORT_DONE",
+        "fail_ev": "EV_EXPORT_FAILED",
+        "start_apply": "ActionExportStartApply",
+        "start_io": "ActionExportStartIO",
+        "done_apply": "ActionExportDoneApply",
+        "done_io": "ActionExportDoneIO",
+        "fail_apply": "ActionExportFailedApply",
+        "fail_io": "ActionExportFailedIO",
+    },
+    "retext": {
+        "state": "FSM_RETEXTING",
+        "start_ev": "EV_RETEXT_CLICK",
+        "done_ev": "EV_RETEXT_DONE",
+        "fail_ev": "EV_RETEXT_FAILED",
+        "start_apply": "ActionRetextStartApply",
+        "start_io": "ActionRetextStartIO",
+        "done_apply": "ActionRetextDoneApply",
+        "done_io": "ActionRetextDoneIO",
+        "fail_apply": "ActionRetextFailedApply",
+        "fail_io": "ActionRetextFailedIO",
+    },
+    "reword": {
+        "state": "FSM_REPROCESSING",
+        "start_ev": "EV_REPROCESS_CLICK",
+        "done_ev": "EV_REPROCESS_DONE",
+        "fail_ev": "EV_REPROCESS_FAILED",
+        "start_apply": "ActionReprocessStartApply",
+        "start_io": "ActionReprocessStartIO",
+        "done_apply": "ActionReprocessDoneApply",
+        "done_io": "ActionReprocessDoneIO",
+        "fail_apply": "ActionReprocessFailedApply",
+        "fail_io": "ActionReprocessFailedIO",
+    },
+}
+
+
+def _d13_run_done_io_fsm_probe(
+    ahk_env: AhkEnv,
+    case_dir: Path,
+    *,
+    action: str,
+    port: int,
+    token: str = AHK_TOKEN,
+    cli_exit_code: int = 1,
+    cli_stdout: str = "",
+) -> dict[str, Any]:
+    spec = _D13_DONE_IO_SPECS[action]
+    case_dir.mkdir(parents=True, exist_ok=True)
+    temp_dir = case_dir / "temp"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    json_lib = ahk_env.native_script.parents[1] / "Lib" / "JsonParser.ahk"
+    b64_lib = ahk_env.native_script.parents[1] / "Lib" / "B64Util.ahk"
+    jp_text = re.sub(r"^#Requires[^\r\n]*\r?\n?", "", json_lib.read_text(encoding="utf-8-sig"))
+    cli_out_file = case_dir / "cli_stdout.txt"
+    cli_out_file.write_text(cli_stdout, encoding="utf-8")
+    needed = (
+        "FormatHttpHost",
+        "BuildEndpointBaseUrl",
+        "SanitizeDiagnostic",
+        "ResolveControllerEndpoint",
+        "_ExtractHttpErrorCode",
+        "JSON_Stringify",
+        "SendControllerRequest",
+        "FsmInit",
+        "FsmDispatch",
+        "FsmLog",
+        "UpdateStatus",
+        "UpdateButtonState",
+        spec["start_apply"],
+        spec["start_io"],
+        spec["done_apply"],
+        spec["done_io"],
+        spec["fail_apply"],
+        spec["fail_io"],
+    )
+    extracted = "\n".join(_extract_ahk_function(ahk_env.source, fn) for fn in needed if f"\n{fn}(" in ahk_env.source)
+    out_file = case_dir / "done_io_result.json"
+
+    harness = f"""#Requires AutoHotkey v2.0
+#NoTrayIcon
+#SingleInstance Off
+#Include "{b64_lib}"
+global G_ServerHost := "127.0.0.1"
+global G_ServerPort := {port}
+global G_ControllerPort := {port}
+global G_ServerApiKey := "{token}"
+global G_FsmTestMode := false
+global G_FsmDispatching := false
+global G_ShowInfoWindows := true
+global FSM_LOADING := "LOADING", FSM_IDLE := "IDLE", FSM_SAVING := "SAVING"
+global FSM_RELOADING := "RELOADING", FSM_REPROCESSING := "REPROCESSING"
+global FSM_RETEXTING := "RETEXTING", FSM_EXPORTING := "EXPORTING"
+global FSM_CLOSING := "CLOSING", FSM_ERROR := "ERROR"
+global EV_SAVE_CLICK := "EV_SAVE_CLICK"
+global EV_EXPORT_CLICK := "EV_EXPORT_CLICK", EV_EXPORT_DONE := "EV_EXPORT_DONE", EV_EXPORT_FAILED := "EV_EXPORT_FAILED"
+global EV_RETEXT_CLICK := "EV_RETEXT_CLICK", EV_RETEXT_DONE := "EV_RETEXT_DONE", EV_RETEXT_FAILED := "EV_RETEXT_FAILED"
+global EV_REPROCESS_CLICK := "EV_REPROCESS_CLICK", EV_REPROCESS_DONE := "EV_REPROCESS_DONE"
+global EV_REPROCESS_FAILED := "EV_REPROCESS_FAILED"
+global G_DeskPythonPath := "fake-python"
+global G_DeskScriptPath := "fake-desk.py"
+global G_LastControllerError := ""
+global G_CliCount := 0
+global G_WatcherCalls := 0
+global G_WatcherLog := ""
+global G_WatcherPid := 0
+global G_Modals := []
+
+global G_FSM_TRANSITIONS := Map(
+    FSM_IDLE, Map(
+        {spec["start_ev"]}, {{ nextState: {spec["state"]}, apply: "{spec["start_apply"]}", io: "{spec["start_io"]}" }}
+    ),
+    {spec["state"]}, Map(
+        {spec["done_ev"]}, {{ nextState: FSM_IDLE, apply: "{spec["done_apply"]}", io: "{spec["done_io"]}" }},
+        {spec["fail_ev"]}, {{ nextState: FSM_IDLE, apply: "{spec["fail_apply"]}", io: "{spec["fail_io"]}" }}
+    )
+)
+
+class FakeBrowser {{
+    startPolling() {{
+    }}
+}}
+LayoutButtons(*) {{
+}}
+WatchFile(*) {{
+}}
+WorkerWatchdogTimeout(*) {{
+}}
+StartImportWatcher(g, logPath, pid := 0) {{
+    global G_WatcherCalls, G_WatcherLog, G_WatcherPid
+    G_WatcherCalls += 1
+    G_WatcherLog := String(logPath)
+    G_WatcherPid := Integer(pid)
+}}
+KardenMsgBox(text, title := "Kardenwort", opts := "") {{
+    global G_Modals
+    G_Modals.Push({{ text: String(text), title: String(title), opts: String(opts) }})
+    return "OK"
+}}
+RunSilent(cmd, &out, &err) {{
+    global G_CliCount
+    G_CliCount += 1
+    out := FileRead("{cli_out_file}", "UTF-8-RAW")
+    err := "cli stderr"
+    return {cli_exit_code}
+}}
+
+g := {{
+    TextMode: "multi",
+    Title: "",
+    CurrentStatusText: "",
+    TimerWorkerWatchdog: "",
+    wb: {{document: {{parentWindow: FakeBrowser()}}}},
+    ZID: "20261228153324",
+    Lang: "de",
+    TsvPath: A_Temp "\\unused.tsv"
+}}
+FsmInit(g)
+g.FsmState := FSM_IDLE
+g.FsmMemory["IsDirty"] := false
+FsmDispatch(g, {spec["start_ev"]}, "[0]")
+
+modalsJson := "["
+for idx, m in G_Modals {{
+    modalsJson .= (idx > 1 ? "," : "")
+        . '{{"text":' JSON_Stringify(m.text)
+        . ',"title":' JSON_Stringify(m.title)
+        . ',"opts":' JSON_Stringify(m.opts) '}}'
+}}
+modalsJson .= "]"
+
+logJson := "["
+if (g.HasOwnProp("StatusLog")) {{
+    for idx, entry in g.StatusLog {{
+        logJson .= (idx > 1 ? "," : "") JSON_Stringify(entry)
+    }}
+}}
+logJson .= "]"
+
+res := '{{"cli":' G_CliCount
+    . ',"fsm_state":' JSON_Stringify(g.FsmState)
+    . ',"status_text":' JSON_Stringify(g.CurrentStatusText)
+    . ',"title":' JSON_Stringify(g.Title)
+    . ',"active_retext":' (g.FsmMemory.Get("ActiveRetext", false) ? "true" : "false")
+    . ',"active_reprocess":' (g.FsmMemory.Get("ActiveReprocess", false) ? "true" : "false")
+    . ',"watcher_calls":' G_WatcherCalls
+    . ',"watcher_log":' JSON_Stringify(G_WatcherLog)
+    . ',"watcher_pid":' G_WatcherPid
+    . ',"modals":' modalsJson
+    . ',"status_log":' logJson '}}'
+try FileDelete("{out_file}")
+FileAppend(res, "{out_file}", "UTF-8-RAW")
+ExitApp(0)
+""" + "\n" + jp_text + "\n" + extracted
+
+    script = case_dir / "d13_done_io_probe.ahk"
+    script.write_text(harness, encoding="utf-8")
+    env = dict(os.environ)
+    env["TEMP"] = str(temp_dir)
+    env["TMP"] = str(temp_dir)
+    proc = subprocess.run(
+        [str(ahk_env.exe), "/ErrorStdOut", str(script)],
+        cwd=str(temp_dir),
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    parsed = json.loads(out_file.read_text(encoding="utf-8"))
+    parsed["leftover_tmp"] = sorted(p.name for p in temp_dir.glob("karden_*"))
+    return parsed
+
+
+@pytest.mark.parametrize("action", ["export", "retext", "reword"])
+def test_ahk_save_admission_d13_async_started_preserves_pending_status(
+    ahk_env: AhkEnv,
+    tmp_path: Path,
+    action: str,
+) -> None:
+    """Real Action*DoneApply/IO: HTTP 200 with status=success + *_started=true keeps pending status (not complete)."""
+    async_bodies = {
+        "export": {
+            "status": "success",
+            "session_zid": "20261228153324",
+            "delivery_state": "import_started",
+            "import_started": True,
+            "pid": 4321,
+            "log": "fake.log",
+        },
+        "retext": {
+            "status": "success",
+            "session_zid": "20261228153324",
+            "retext_started": True,
+        },
+        "reword": {
+            "status": "success",
+            "session_zid": "20261228153324",
+            "reword_started": True,
+        },
+    }
+    sync_bodies = {
+        "export": {
+            "status": "success",
+            "session_zid": "20261228153324",
+            "delivery_state": "import_complete",
+            "import_started": False,
+        },
+        "retext": {
+            "status": "success",
+            "session_zid": "20261228153324",
+            "retext_started": False,
+        },
+        "reword": {
+            "status": "success",
+            "session_zid": "20261228153324",
+            "reword_started": False,
+        },
+    }
+    reply_state: dict[str, Any] = {"body": json.dumps(async_bodies[action]).encode("utf-8"), "received": 0}
+
+    class _DoneHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            reply_state["received"] += 1
+            body = reply_state["body"]
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_args: Any) -> None:
+            return
+
+    server = create_browser_test_server(_DoneHandler)
+    server.start()
+    try:
+        # 1. HTTP 200 with BOTH status=success AND *_started=true -> distinct pending/started state
+        obs_async = _d13_run_done_io_fsm_probe(
+            ahk_env, tmp_path / f"{action}_http_async", action=action, port=server.server_port
+        )
+        assert reply_state["received"] == 1 and obs_async["cli"] == 0, (action, obs_async)
+        assert obs_async["fsm_state"] == "IDLE" and obs_async["leftover_tmp"] == [], (action, obs_async)
+        if action == "export":
+            assert obs_async["status_text"] == "Exporting to Anki in background...", obs_async
+            assert obs_async["title"].endswith(" - Exporting to Anki in background..."), obs_async
+            assert obs_async["watcher_calls"] == 1 and obs_async["watcher_pid"] == 4321, obs_async
+            assert obs_async["watcher_log"] == "fake.log" and obs_async["modals"] == [], obs_async
+        elif action == "retext":
+            assert obs_async["active_retext"] is True, obs_async
+            assert obs_async["status_text"] == "Re-texting...", obs_async
+            assert "complete" not in obs_async["status_text"].lower(), obs_async
+            assert "complete" not in obs_async["title"].lower(), obs_async
+        else:
+            assert obs_async["active_reprocess"] is True, obs_async
+            assert "re-processing" in obs_async["status_text"].lower(), obs_async
+            assert "complete" not in obs_async["status_text"].lower(), obs_async
+            assert "complete" not in obs_async["title"].lower(), obs_async
+            assert any("Re-processing started" in s for s in obs_async["status_log"]), obs_async
+
+        # 2. Control: synchronous completion (status=success, *_started=false) reports completed status
+        reply_state["body"] = json.dumps(sync_bodies[action]).encode("utf-8")
+        reply_state["received"] = 0
+        obs_sync = _d13_run_done_io_fsm_probe(
+            ahk_env, tmp_path / f"{action}_http_sync", action=action, port=server.server_port
+        )
+        assert reply_state["received"] == 1 and obs_sync["cli"] == 0, (action, obs_sync)
+        if action == "export":
+            assert obs_sync["status_text"] == "Ready" and obs_sync["watcher_calls"] == 0, obs_sync
+            assert len(obs_sync["modals"]) == 1 and "Favorites exported." in obs_sync["modals"][0]["text"], obs_sync
+        elif action == "retext":
+            assert obs_sync["active_retext"] is False and obs_sync["status_text"] == "Re-text complete", obs_sync
+        else:
+            assert obs_sync["active_reprocess"] is False and obs_sync["status_text"] == "Re-process complete", obs_sync
+    finally:
+        server.server_close()
+
+    # 3. Offline CLI async-started control preserves pending status too
+    cli_async_json = {
+        "export": (
+            '{"status":"success","import_started":true,'
+            '"delivery_state":"import_started","pid":777,"log":"c.log"}'
+        ),
+        "retext": '{"status":"success","retext_started":true}',
+        "reword": '{"status":"success","reprocess_started":true}',
+    }[action]
+    obs_cli = _d13_run_done_io_fsm_probe(
+        ahk_env,
+        tmp_path / f"{action}_cli_async",
+        action=action,
+        port=_d13_unused_loopback_port(),
+        cli_exit_code=0,
+        cli_stdout=cli_async_json + "\n",
+    )
+    assert obs_cli["cli"] == 1 and obs_cli["fsm_state"] == "IDLE" and obs_cli["leftover_tmp"] == [], obs_cli
+    if action == "export":
+        assert obs_cli["status_text"] == "Exporting to Anki in background...", obs_cli
+        assert obs_cli["watcher_calls"] == 1 and obs_cli["watcher_pid"] == 777, obs_cli
+    elif action == "retext":
+        assert obs_cli["active_retext"] is True and obs_cli["status_text"] == "Re-texting...", obs_cli
+    else:
+        assert obs_cli["active_reprocess"] is True and "re-processing" in obs_cli["status_text"].lower(), obs_cli
+        assert "complete" not in obs_cli["status_text"].lower(), obs_cli
