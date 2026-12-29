@@ -999,7 +999,10 @@ def test_e2e_07_step723_phase8a_code2_spec_w4c_overlay_fallback_grouping_sort_an
         expect(_row_by_lemma(page2, "Bei")).to_have_attribute("data-selected", "0")
 
         # Real POST /api/v1/tag toggling child-plane 'Der' (sentence 1, token 0, target_lemma='der')
-        restored_fp = e2e_page.evaluate("() => window.FINGERPRINT")
+        fp_status, fp_body = e2e_world.api_request("GET", f"/session/status?zid={zid}&committed=1")
+        assert fp_status == 200, fp_body
+        restored_fp = fp_body["data"]["fingerprint"]
+        assert isinstance(restored_fp, str) and restored_fp
         tag_req = urllib.request.Request(
             f"{e2e_world.base_url}/api/v1/tag",
             data=json.dumps({
@@ -3023,7 +3026,10 @@ def test_save_admission_f17_ui_delete_commits_active_edit_and_respects_save_fenc
     edit_cell(e2e_page, "kw-cell-lemma", "Heim")
 
     held: list = []
-    e2e_page.route("**/session/save", lambda route: held.append(route), times=1)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held.append(route) if not held else route.continue_(),
+    )
     try:
         e2e_page.evaluate("() => { window.__f17DelSave = window.onSaveClick(false); }")
         wait_held(e2e_page, held, 1)
@@ -3037,3 +3043,273 @@ def test_save_admission_f17_ui_delete_commits_active_edit_and_respects_save_fenc
     e2e_page.get_by_test_id("kw-btn-delete").click()
     expect(row0_c).to_be_visible()
     assert [w["lemma"] for w in sorted_words(e2e_world, zid_c)] == ["Heim", "Baum"]
+
+
+def test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Task 4.1 real transports: HTTP, native bridge, working TSV CLI & SQLite reject bad edits & export cleanly."""
+    import csv
+
+    edit_cell, _pending, _shortcut, _seed_beim, sorted_words, _wait_held, wait_idle = _sa1b_helpers()
+
+    def _read_fav_rows(zid_val: str) -> list[tuple[str, str]]:
+        out: list[tuple[str, str]] = []
+        for path in sorted(e2e_world.favorites_dir.rglob(f"{zid_val}*.tsv")):
+            with path.open(encoding="utf-8-sig", newline="") as stream:
+                for rec in csv.DictReader(stream, delimiter="\t"):
+                    out.append((rec.get("WordSource", ""), rec.get("WordDestination", "")))
+        return out
+
+    # 1. Real HTTP + SQLite: rejected blank lemma, unknown selection & duplicate leave selected Haus intact for export
+    zid_http = e2e_world.seed_two_sentence_session("20261228154101")
+    e2e_world.open_desk(e2e_page, zid_http, wait_sse=True)
+    e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]').click()
+    e2e_world.flush_pending_saves(e2e_page)
+    w0 = sorted_words(e2e_world, zid_http)
+    assert w0[0]["selected"] == 1 and w0[1]["selected"] == 0
+
+    for bad_deltas in (
+        [{"row_id": 0, "word_id": w0[0]["id"], "sentence_idx": 1, "token_order": 0,
+          "target_lemma": "Haus", "column": "WordSource", "value": "   "}],
+        [{"row_id": 0, "word_id": w0[0]["id"], "sentence_idx": 1, "token_order": 0,
+          "target_lemma": "Haus", "column": "DeskSelected", "value": "oops"}],
+        [
+            {"row_id": 0, "word_id": w0[0]["id"], "sentence_idx": 1, "token_order": 0,
+             "target_lemma": "Haus", "column": "WordSource", "value": "Heim"},
+            {"row_id": 0, "word_id": w0[0]["id"], "sentence_idx": 1, "token_order": 0,
+             "target_lemma": "Haus", "column": "WordSource", "value": "Hof"},
+        ],
+    ):
+        st, pay = e2e_world.api_request("POST", "/session/save", {
+            "session_zid": zid_http, "language": "de", "deltas": bad_deltas,
+        })
+        assert st == 400 and pay.get("error_code") == "INVALID_PAYLOAD", (st, pay)
+
+    assert sorted_words(e2e_world, zid_http) == w0
+    e2e_world.reload_desk(e2e_page)
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("kw-btn-export").click()
+    assert _read_fav_rows(zid_http) == [("Haus", "дом")]
+
+    # 2. Real Native Bridge (persist_selection refusal + uncertainty + valid 200 + capture/acknowledge)
+    zid_nat = e2e_world.seed_two_sentence_session("20261228154102")
+    e2e_world.open_desk(e2e_page, zid_nat, wait_sse=True)
+    e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]').click()
+    e2e_world.flush_pending_saves(e2e_page)
+    edit_cell(e2e_page, "kw-cell-lemma", "Heim")
+    nat_res = e2e_page.evaluate(
+        """async ({baseUrl, apiToken, sessionZid}) => {
+            const origFetch = window.fetch;
+            const origAhk = window.ahkCall;
+            let step = 0;
+            try {
+                window.fetch = undefined;
+                window.ahkCall = (action, payload) => {
+                    if (action !== 'persist_selection') return JSON.stringify({ok: true});
+                    step += 1;
+                    if (step === 1) {
+                        return JSON.stringify({
+                            ok: false, outcome: 'refused', uncertain: false,
+                            http_status: 409, error_code: 'ROW_STALE', error: 'refused 409',
+                        });
+                    }
+                    if (step === 2) {
+                        return JSON.stringify({
+                            ok: false, outcome: 'uncertain', uncertain: true,
+                            http_status: 0, error_code: 'TRANSPORT_UNCERTAIN', error: 'timeout',
+                        });
+                    }
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('POST', baseUrl + '/session/save', false);
+                    xhr.setRequestHeader('Content-Type', 'application/json');
+                    xhr.setRequestHeader('X-API-Token', apiToken);
+                    xhr.send(payload);
+                    return xhr.responseText;
+                };
+                const r1 = await window.onSaveClick(false);
+                const d1 = window.isDirty();
+                const r2 = await window.onSaveClick(false);
+                const d2 = window.isDirty();
+                const r3 = await window.onSaveClick(false);
+                const d3 = window.isDirty();
+                return { r1, d1, r2, d2, r3, d3, step };
+            } finally {
+                window.fetch = origFetch;
+                window.ahkCall = origAhk;
+            }
+        }""",
+        {"baseUrl": e2e_world.base_url, "apiToken": e2e_world.token, "sessionZid": zid_nat},
+    )
+    assert nat_res == {"r1": False, "d1": True, "r2": False, "d2": True, "r3": True, "d3": False, "step": 3}, nat_res
+    assert [w["lemma"] for w in sorted_words(e2e_world, zid_nat)] == ["Heim", "Baum"]
+    e2e_world.reload_desk(e2e_page)
+    with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+        e2e_page.get_by_test_id("kw-btn-export").click()
+    assert _read_fav_rows(zid_nat) == [("Heim", "дом")]
+
+    # 3. Real Working TSV CLI (edit-save subprocess): rejected bad edits leave bytes intact; valid edit exports cleanly
+    zid_cli = "20261228154103"
+    tsv_cfg_path = e2e_world.tmp_path / "t41_tsv_cli_config.ini"
+    tsv_cfg_path.write_text(
+        e2e_world.config_path.read_text(encoding="utf-8").replace("backend = sqlite", "backend = tsv"),
+        encoding="utf-8",
+    )
+    working_tsv = e2e_world.results_dir / f"{zid_cli}-t41-cli.de.tsv"
+    initial_tsv = (
+        "TokenOrder\tSentenceSourceIndex\tSentenceSource\tQuotation\tWordSource\tWordDestination\tDeskSelected\n"
+        "0\t1\tDas Haus ist neu.\tHaus\tHaus\tдом\t1\n"
+        "0\t2\tDer Baum ist alt.\tBaum\tBaum\tдерево\t0\n"
+    )
+    working_tsv.write_text(initial_tsv, encoding="utf-8")
+    before_bytes = working_tsv.read_bytes()
+
+    for idx, bad_cli in enumerate((
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+          "column": "WordSource", "value": "  "}],
+        [{"row_id": 0, "sentence_idx": 1, "token_order": 0, "target_lemma": "Haus",
+          "column": "DeskSelected", "value": "maybe"}],
+    )):
+        bad_file = e2e_world.tmp_path / f"t41_bad_{idx}.json"
+        bad_file.write_text(json.dumps(bad_cli), encoding="utf-8")
+        proc_bad = _step724_run_cli_edit_save(tsv_cfg_path, bad_file, zid=zid_cli, tsv_path=working_tsv)
+        assert proc_bad.returncode != 0 and "INVALID_PAYLOAD" in proc_bad.stderr, (proc_bad.returncode, proc_bad.stderr)
+        assert working_tsv.read_bytes() == before_bytes
+
+    ok_file = e2e_world.tmp_path / "t41_ok.json"
+    ok_file.write_text(
+        json.dumps([{
+            "row_id": 0, "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "Haus", "column": "WordSource", "value": "Heim",
+        }]),
+        encoding="utf-8",
+    )
+    proc_ok = _step724_run_cli_edit_save(tsv_cfg_path, ok_file, zid=zid_cli, tsv_path=working_tsv)
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    cli_lines = working_tsv.read_text(encoding="utf-8").splitlines()
+    assert "\tHeim\tдом\t1" in cli_lines[1] and "\tBaum\tдерево\t0" in cli_lines[2]
+
+
+def test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Task 4.6 combined journey: remount + Save order + lost reply + owner reuse + stale export + valid export."""
+    import csv
+
+    edit_cell, _pending, _shortcut, seed_beim, sorted_words, wait_held, wait_idle = _sa1b_helpers()
+    zid = "20261228154601"
+    seed_beim(e2e_world, zid)
+    e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+    w0 = sorted_words(e2e_world, zid)
+    id_bei, id_der, id_baum = w0[0]["id"], w0[1]["id"], w0[2]["id"]
+
+    # Open Window B on original owners BEFORE Window A mutates and reassigns names
+    page_b = e2e_page.context.new_page()
+    try:
+        e2e_world.open_desk(page_b, zid, wait_sse=True)
+        # Window B prepares stale selection of original bei (word 1) via UI before reuse
+        page_b.locator('[data-testid="kw-lemma-row"][data-row-id="0"]').click()
+        e2e_world.flush_pending_saves(page_b)
+        assert sorted_words(e2e_world, zid)[0]["selected"] == 1
+
+        # 1. Remount + Save ordering on Baum (sentence 2) in Window A
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        edit_cell(e2e_page, "kw-cell-lemma", "Tanne", row_index=0)
+        # Switch to sentence 1 and back to sentence 2 (remount) without saving
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Tanne")
+        edit_cell(e2e_page, "kw-cell-translation", "ель-1", row_index=0)
+
+        # Hold first Save and enqueue newer translation 'ель-финал' via pagehide close order check
+        e2e_page.evaluate("() => { window.__CONFIG__.auto_save_on_close = true; }")
+        held_ord: list = []
+        e2e_page.route("**/session/save", lambda route: held_ord.append(route))
+        try:
+            e2e_page.evaluate("() => { window.__t46Ord = window.onSaveClick(false); }")
+            wait_held(e2e_page, held_ord, 1)
+            edit_cell(e2e_page, "kw-cell-translation", "ель-финал", row_index=0)
+            e2e_page.evaluate("() => window.dispatchEvent(new PageTransitionEvent('pagehide', {persisted: false}))")
+            wait_held(e2e_page, held_ord, 2)
+            # Deliver newer close save FIRST, older manual save SECOND
+            r_new = held_ord[1].fetch()
+            assert r_new.status == 200
+            held_ord[1].fulfill(response=r_new)
+            r_old = held_ord[0].fetch()
+            held_ord[0].fulfill(response=r_old)
+        finally:
+            e2e_page.unroute("**/session/save")
+        e2e_world.open_desk(e2e_page, zid, wait_sse=True)
+        e2e_page.get_by_test_id("kw-tab-chip-3").click()
+        w_after_ord = sorted_words(e2e_world, zid)
+        assert w_after_ord[2]["id"] == id_baum
+        assert w_after_ord[2]["lemma"] == "Tanne" and w_after_ord[2]["word_destination"] == "ель-финал"
+
+        # 2. Lost reply on Tanne -> Fichte, type Kiefer, reconcile, then Save
+        save_a = e2e_page.get_by_test_id("kw-btn-save")
+        edit_cell(e2e_page, "kw-cell-lemma", "Fichte", row_index=0)
+        held_lost: list = []
+        e2e_page.route(
+            "**/session/save",
+            lambda route: held_lost.append(route) if not held_lost else route.continue_(),
+        )
+        try:
+            save_a.click()
+            wait_held(e2e_page, held_lost, 1)
+            assert held_lost[0].fetch().status == 200
+            held_lost[0].abort("failed")
+            wait_idle(e2e_page)
+        finally:
+            e2e_page.unroute("**/session/save")
+        edit_cell(e2e_page, "kw-cell-lemma", "Kiefer", row_index=0)
+        # Reconcile Fichte then save Kiefer
+        save_a.click()
+        wait_idle(e2e_page)
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_a.click()
+        wait_idle(e2e_page)
+        assert sorted_words(e2e_world, zid)[2]["lemma"] == "Kiefer"
+
+        # 3. Owner reuse in Window A: bei -> neben, der -> bei at (1, 0)
+        e2e_page.get_by_test_id("kw-tab-chip-2").click()
+        _sa1b_window_a_reassign_beim(e2e_page, edit_cell)
+        w_reused = sorted_words(e2e_world, zid)
+        assert [(w["id"], w["lemma"], w["selected"]) for w in w_reused] == [
+            (id_bei, "neben", 1),
+            (id_der, "bei", 0),
+            (id_baum, "Kiefer", 0),
+        ]
+
+        # 4. Stale Window B tries Export targeting original bei (id_bei) -> rejected with 409, 0 TSV, der untouched
+        with page_b.expect_response(lambda r: "/session/export" in r.url) as stale_exp:
+            page_b.get_by_test_id("kw-btn-export").click()
+        assert stale_exp.value.status == 409, f"Stale export after reuse must return 409: {stale_exp.value.status}"
+        assert list(e2e_world.favorites_dir.rglob(f"{zid}*.tsv")) == []
+        assert [(w["id"], w["lemma"], w["selected"]) for w in sorted_words(e2e_world, zid)] == [
+            (id_bei, "neben", 1),
+            (id_der, "bei", 0),
+            (id_baum, "Kiefer", 0),
+        ]
+
+        # 5. Valid Window A selects neben + Kiefer on Master Overview (leaving sibling bei unselected) & exports
+        e2e_page.get_by_test_id("kw-tab-chip-1").click()
+        ov_rows = e2e_page.get_by_test_id("kw-lemma-row")
+        ov_lemmas = e2e_page.get_by_test_id("kw-cell-lemma").all_inner_texts()
+        assert set(ov_lemmas) == {"neben", "bei", "Kiefer"}, ov_lemmas
+        for idx_ov, lem_text in enumerate(ov_lemmas):
+            if lem_text in ("neben", "Kiefer"):
+                ov_rows.nth(idx_ov).click()
+        e2e_world.flush_pending_saves(e2e_page)
+        with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
+            e2e_page.get_by_test_id("kw-btn-export").click()
+
+        fav_files = sorted(e2e_world.favorites_dir.rglob(f"{zid}*.tsv"))
+        assert len(fav_files) == 1, fav_files
+        with fav_files[0].open(encoding="utf-8-sig", newline="") as stream:
+            exported = [(r["WordSource"], r["WordDestination"]) for r in csv.DictReader(stream, delimiter="\t")]
+        assert exported == [("neben", "у"), ("Kiefer", "ель-финал")], exported
+        assert sorted_words(e2e_world, zid)[1]["selected"] == 0
+    finally:
+        page_b.close()

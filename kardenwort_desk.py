@@ -10218,6 +10218,42 @@ def extract_zid(path):
     return match.group(1) if match else "00000000000000"
 
 
+def _resolve_sqlite_render_path_zid(tsv_path, zid) -> str:
+    """Resolve the exact SQLite session identifier for render without stripping suffixed ZIDs."""
+    z_str = str(zid or "").strip()
+    if not tsv_path:
+        return z_str
+    if isinstance(tsv_path, str):
+        raw_t = tsv_path.strip()
+        if raw_t and re.fullmatch(r'[A-Za-z0-9_-]+', raw_t):
+            return raw_t
+    name = tsv_path.name if hasattr(tsv_path, 'name') else Path(str(tsv_path)).name
+    if z_str and z_str != "00000000000000" and (name == z_str or name.startswith(f"{z_str}-")):
+        return z_str
+    return str(extract_zid(tsv_path))
+
+
+def _sqlite_render_candidate_zids(working_tsv_path, zid) -> List[str]:
+    """Return exact SQLite session ZID candidates for render without prefix-sibling fallback."""
+    if isinstance(working_tsv_path, str):
+        raw_w = working_tsv_path.strip()
+        if raw_w and raw_w != "00000000000000" and re.fullmatch(r'[A-Za-z0-9_-]+', raw_w):
+            return [raw_w]
+    candidates: List[str] = []
+    z_str = str(zid or "").strip()
+    if z_str and z_str != "00000000000000":
+        candidates.append(z_str)
+    tsv_zid = extract_zid(working_tsv_path)
+    if (
+        tsv_zid
+        and tsv_zid != "00000000000000"
+        and tsv_zid not in candidates
+        and not (z_str and z_str.startswith(f"{tsv_zid}-"))
+    ):
+        candidates.append(tsv_zid)
+    return candidates
+
+
 GERMAN_UMLAUT_MAP = {
     'ä': 'ae', 'ö': 'oe', 'ü': 'ue', 'ß': 'ss', 'ẞ': 'ss',
     'Ä': 'ae', 'Ö': 'oe', 'Ü': 'ue',
@@ -16994,7 +17030,7 @@ html, body {{
 
     if is_mismatch:
         working_tsv_path = (
-            str(extract_zid(tsv_path) if tsv_path else zid)
+            _resolve_sqlite_render_path_zid(tsv_path, zid)
             if is_sqlite
             else _resolve_tsv_render_working_path(
                 results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview, read_only=read_only
@@ -17025,7 +17061,7 @@ html, body {{
             headers = ["WordSource", "WordDestination", "WordSourceInflectedForm", "WordSourceIPA", "WordSourceMorphologyAI", "DeskSelected"]
     elif (tsv_path and (Path(tsv_path).exists() or is_sqlite)) or (is_sqlite and session_exists_in_storage):
         working_tsv_path = (
-            str(extract_zid(tsv_path) if tsv_path else zid)
+            _resolve_sqlite_render_path_zid(tsv_path, zid)
             if is_sqlite
             else _resolve_tsv_render_working_path(
                 results_dir, tsv_path, zid, slug, language, read_only_preview=read_only_preview, read_only=read_only
@@ -17064,8 +17100,7 @@ html, body {{
         tsv_slug = parsed_tsv_slug
 
     if is_sqlite and (not text or not text.strip()):
-        tsv_zid = extract_zid(working_tsv_path)
-        for candidate_zid in [tsv_zid, zid]:
+        for candidate_zid in _sqlite_render_candidate_zids(working_tsv_path, zid):
             if candidate_zid and str(candidate_zid).strip() and str(candidate_zid).strip() != "00000000000000":
                 try:
                     restored_meta = storage_adapter.restore_session(str(candidate_zid).strip())
@@ -17171,8 +17206,7 @@ html, body {{
                     if t_ord.isdigit():
                         row_provenances[int(t_ord)] = w_prov
     elif is_sqlite and not preloaded_bundle:
-        tsv_zid = extract_zid(working_tsv_path)
-        for candidate_zid in [tsv_zid, zid]:
+        for candidate_zid in _sqlite_render_candidate_zids(working_tsv_path, zid):
             if candidate_zid and str(candidate_zid).strip() and str(candidate_zid).strip() != "00000000000000":
                 db_words = storage_adapter.db.get_words_by_session(str(candidate_zid).strip())
                 if db_words:
@@ -17542,8 +17576,7 @@ html, body {{
             elif str(s.get("sentence_source", "")).strip().startswith("#") and (s_idx not in extracted_translations or not extracted_translations[s_idx]):
                 extracted_translations[s_idx] = str(s.get("sentence_source", "")).strip()
     elif is_sqlite and not preloaded_bundle:
-        tsv_zid = extract_zid(working_tsv_path)
-        for candidate_zid in [tsv_zid, zid]:
+        for candidate_zid in _sqlite_render_candidate_zids(working_tsv_path, zid):
             if candidate_zid and str(candidate_zid).strip() and str(candidate_zid).strip() != "00000000000000":
                 db_sents = storage_adapter.db.get_sentences_by_session(str(candidate_zid).strip())
                 if db_sents:

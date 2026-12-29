@@ -10541,7 +10541,9 @@
                     if (!window.ahkCall) throw new Error('Native bridge is no longer attached');
                     var data = JSON.parse(window.ahkCall('persist_selection', nativeBody));
                     var okFlag = data.ok !== false && !data.error && data.status !== 'error';
-                    return {ok: okFlag, status: okFlag ? 200 : 400, json: function() { return Promise.resolve(data); }};
+                    var uncertainBridge = data.uncertain === true || data.outcome === 'uncertain' || data.outcome === 'offline';
+                    var bridgeStatus = okFlag ? 200 : (uncertainBridge ? 0 : (Number(data.http_status) || 400));
+                    return {ok: okFlag, status: bridgeStatus, json: function() { return Promise.resolve(data); }};
                 });
             } else {
                 request = fetch(resolveBackendUrl('/session/save'), {

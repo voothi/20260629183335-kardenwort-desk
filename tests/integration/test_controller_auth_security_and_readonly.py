@@ -10147,7 +10147,7 @@ vm.runInNewContext(fs.readFileSync('web/js/features/retext.js', 'utf8'), ctx);
 const RetextOperation = ctx.window.RetextOperation;
 assert.strictEqual(typeof RetextOperation.create, 'function');
 
-async function runCase(deliverForeignSse) {
+async function runCase(deliverForeignSse, supersedeFirstRead) {
   const sessionZid = '20261228164132';
   let sendCalls = 0;
   let readCalls = 0;
@@ -10169,6 +10169,11 @@ async function runCase(deliverForeignSse) {
     },
     read: () => {
       readCalls += 1;
+      if (supersedeFirstRead && readCalls === 1) {
+        const err = new Error('Status read superseded by a save or session change');
+        err.name = 'StaleStatusRead';
+        return Promise.reject(err);
+      }
       return Promise.resolve({
         ok: true,
         status: 200,
@@ -10232,7 +10237,8 @@ async function runCase(deliverForeignSse) {
 
   await submitPromise;
   assert.strictEqual(sendCalls, 1, 'Reconciliation must never dispatch a second translation');
-  assert.ok(readCalls >= 1, 'Expected authoritative read reconciliation (deliverForeignSse=' + deliverForeignSse + ')');
+  const minReads = supersedeFirstRead ? 2 : 1;
+  assert.ok(readCalls >= minReads, 'Expected authoritative read reconciliation (reads=' + readCalls + ')');
   assert.ok(
     applied.every((entry) => entry.sentences[1] !== 'V1 s1' && entry.sentences[2] !== 'V1 s2'),
     'Late reply must never apply stale V1: ' + JSON.stringify(applied)
@@ -10244,9 +10250,10 @@ async function runCase(deliverForeignSse) {
 }
 
 (async () => {
-  await runCase(true);
-  await runCase(false);
-  process.stdout.write(JSON.stringify({ ok: true, cases: 2 }));
+  await runCase(true, false);
+  await runCase(false, false);
+  await runCase(true, true);
+  process.stdout.write(JSON.stringify({ ok: true, cases: 3 }));
 })().catch((err) => {
   console.error(err && err.stack ? err.stack : String(err));
   process.exit(1);
@@ -10261,7 +10268,7 @@ async function runCase(deliverForeignSse) {
         timeout=30,
     )
     assert proc.returncode == 0, f"Node RetextOperation contract failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}"
-    assert json.loads(proc.stdout) == {"ok": True, "cases": 2}
+    assert json.loads(proc.stdout) == {"ok": True, "cases": 3}
 
 
 def test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission(tmp_path: Path) -> None:
@@ -10438,3 +10445,143 @@ def test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission(tm
         )
         assert st_alias == 200, (st_alias, pay_alias)
         assert [s for _, _, s in _words_state()] == [0, 1, 0]
+
+
+def test_save_admission_4_2_pure_d5_deletion_bucket_index_parity() -> None:
+    """D5 pure SaveHistoryDeletions: per-call coordinate index matches valid & malformed bindings identically."""
+    res = _run_save_history_node_script(
+        r"""
+const shd = ctx.window.SaveHistoryDeletions;
+const helpers = {
+  normalizeLemma: sh.normalizeLemma,
+  deltaIdentity: sh.deltaIdentity,
+  occIdentity: sh.occIdentity,
+};
+const zid = '20261228054456';
+
+function runCase(snapshot, deletedRows, renames) {
+  const nextAck = Object.create(null);
+  for (const d of snapshot) {
+    const occ = sh.occIdentity(d.sentence_idx, d.token_order, d.target_lemma, d.row_id);
+    const target = renames[occ] ? Object.assign({}, d, { target_lemma: renames[occ].toDisplay }) : d;
+    nextAck[sh.deltaIdentity(target)] = { delta: Object.assign({}, target) };
+  }
+  shd.bindDeletionResults(snapshot, renames, nextAck, { deletedRows, sessionZid: zid }, helpers);
+  return nextAck;
+}
+
+// 1. Reversed shared-coordinate collision bucket (5 siblings on (1, 0)) + distinct coords bind 1-to-1
+const snap1 = [];
+const ret1 = [];
+for (let i = 0; i < 12; i++) {
+  const s = i < 5 ? 1 : (i - 3);
+  const t = 0;
+  const lemma = 'sib_' + i;
+  snap1.push({ row_id: i, sentence_idx: s, token_order: t, target_lemma: lemma, column: '_delete', value: true });
+  ret1.push({
+    row_id: i, sentence_idx: s, token_order: t, target_lemma: lemma, column: '_delete', value: true,
+    restore: [{ session_zid: zid, sentence_index: s, token_order: t, lemma }],
+  });
+}
+ret1.reverse();
+const ack1 = runCase(snap1, ret1, Object.create(null));
+for (let i = 0; i < 12; i++) {
+  const k = sh.deltaIdentity(snap1[i]);
+  assert.strictEqual(ack1[k].delta.restore[0].lemma, 'sib_' + i);
+}
+
+// 2. Legacy echo restriction: renamed single-record echo accepted; 2-record legacy echo rejected
+const dRen = { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true };
+const renMap = Object.create(null);
+renMap[sh.occIdentity(1, 0, 'Haus', 0)] = { toDisplay: 'Heim', toNorm: sh.normalizeLemma('Heim') };
+const echoOk = runCase(
+  [dRen],
+  [{
+    row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true,
+    restore: [{ session_zid: zid, sentence_index: 1, token_order: 0, lemma: 'Heim' }],
+  }],
+  renMap
+);
+assert.strictEqual(
+  echoOk[sh.deltaIdentity(Object.assign({}, dRen, { target_lemma: 'Heim' }))].delta.restore[0].lemma,
+  'Heim'
+);
+assert.throws(
+  () => runCase(
+    [dRen],
+    [{
+      row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true,
+      restore: [
+        { session_zid: zid, sentence_index: 1, token_order: 0, lemma: 'Heim' },
+        { session_zid: zid, sentence_index: 1, token_order: 0, lemma: 'Heim' },
+      ],
+    }],
+    renMap
+  ),
+  /mismatch/i
+);
+
+// 3. Duplicate, ambiguous (omitted row_id), mismatch, foreign session_zid, and malformed object coords rejected
+const dupSnap = [
+  { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true },
+  { row_id: 1, sentence_idx: 2, token_order: 0, target_lemma: 'Baum', column: '_delete', value: true },
+];
+const dupRec = {
+  row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true,
+  restore: [{ session_zid: zid, sentence_index: 1, token_order: 0, lemma: 'Haus' }],
+};
+assert.throws(
+  () => runCase(dupSnap, [dupRec, Object.assign({}, dupRec)], Object.create(null)),
+  /Ambiguous or duplicate/
+);
+const ambSnap = [
+  { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true },
+  { row_id: 1, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true },
+];
+const ambRec = {
+  row_id: null, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true,
+  restore: [{ session_zid: zid, sentence_index: 1, token_order: 0, lemma: 'Haus' }],
+};
+assert.throws(
+  () => runCase(ambSnap, [ambRec, Object.assign({}, ambRec)], Object.create(null)),
+  /Ambiguous or duplicate/
+);
+assert.throws(
+  () => runCase(
+    [dupSnap[0]],
+    [{
+      row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'Haus', column: '_delete', value: true,
+      restore: [{ session_zid: '99999999999999', sentence_index: 1, token_order: 0, lemma: 'Haus' }],
+    }],
+    Object.create(null)
+  ),
+  /mismatch/i
+);
+assert.throws(
+  () => runCase(
+    [dupSnap[0]],
+    [{
+      row_id: 0, sentence_idx: { bad: 1 }, token_order: 0, target_lemma: 'Haus',
+      column: '_delete', value: true, restore: [],
+    }],
+    Object.create(null)
+  ),
+  /mismatch/i
+);
+// 4. Undo restore (value: false) and prototype-safe key isolation
+const undoSnap = [
+  { row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'constructor', column: '_delete', value: false },
+];
+const undoAck = runCase(
+  undoSnap,
+  [{
+    row_id: 0, sentence_idx: 1, token_order: 0, target_lemma: 'constructor',
+    column: '_delete', value: false, restore: [],
+  }],
+  Object.create(null)
+);
+assert.strictEqual(undoAck[sh.deltaIdentity(undoSnap[0])].delta.restore, undefined);
+process.stdout.write(JSON.stringify({ ok: true }));
+"""
+    )
+    assert res == {"ok": True}

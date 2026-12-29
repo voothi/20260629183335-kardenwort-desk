@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "131307a+20261228054456-phase2b",
-  "total_collected": 987,
+  "reviewed_revision": "6395d86+20261228054456-phase4",
+  "total_collected": 992,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -201,6 +201,9 @@
     "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]": [
       "e2e"
     ],
+    "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]": [
+      "e2e"
+    ],
     "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]": [
       "e2e"
     ],
@@ -322,6 +325,12 @@
       "e2e"
     ],
     "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]": [
+      "e2e"
+    ],
+    "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]": [
       "e2e"
     ],
     "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]": [
@@ -744,6 +753,9 @@
     "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification": [
       "integration"
     ],
+    "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity": [
+      "integration"
+    ],
     "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace": [
       "integration"
     ],
@@ -1147,6 +1159,9 @@
       "integration"
     ],
     "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14": [
+      "integration"
+    ],
+    "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract": [
       "integration"
     ],
     "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision": [
@@ -3495,6 +3510,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -3535,6 +3551,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -3662,6 +3680,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -3775,6 +3794,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -4408,6 +4428,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -4448,6 +4469,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -4575,6 +4598,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -4688,6 +4712,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -5426,6 +5451,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -5466,6 +5492,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -5595,6 +5623,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -5708,6 +5737,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -6470,6 +6500,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -6510,6 +6541,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -6637,6 +6670,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -6750,6 +6784,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -7070,6 +7105,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -7107,6 +7143,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -7229,6 +7267,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -7342,6 +7381,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -8004,6 +8044,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -8044,6 +8085,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -8637,6 +8680,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -8750,6 +8794,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -9428,6 +9473,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -9468,6 +9514,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -9595,6 +9643,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -9708,6 +9757,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -10498,6 +10548,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -10538,6 +10589,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -10665,6 +10718,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -10778,6 +10832,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",
@@ -11520,6 +11575,7 @@
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1a_multi_field_successive_renames_tab_switch_and_branch[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1b_delayed_rename_ack_in_flight_undo_supersede_and_autosave[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_e2e_04_step724_r1c_r1d_alias_unicode_tab_reuse_collision_remount_and_selection_only[chromium]",
+      "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f11_ui_unsaved_rename_remount_translation_and_second_rename[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f12_ui_two_sibling_renames_remount_preserves_distinct_owners[chromium]",
       "tests/e2e/test_e2e_04_edit_save_and_overview_cqrs.py::test_save_admission_f13_ui_rename_chain_both_orders_and_swap_no_500[chromium]",
@@ -11560,6 +11616,8 @@
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2d_two_reversals_split_ordering_partial_failure_and_held_delete[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_step724_r2e_r2h_beim_partial_membership_reused_row_id_and_multi_window[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_e2e_07_two_independent_windows_preserve_separate_active_tabs_across_reloads[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_1_real_transports_http_native_cli_sqlite_and_export[chromium]",
+      "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_4_6_combined_owner_reuse_remount_order_lost_reply_selection_export[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_delayed_selection_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_delete_after_name_reuse_rejected[chromium]",
       "tests/e2e/test_e2e_07_delete_undo_and_multi_window.py::test_save_admission_f10_ui_stale_edit_after_name_reuse_rejected[chromium]",
@@ -11687,6 +11745,7 @@
       "tests/integration/test_controller_auth_security_and_readonly.py::test_query_parameter_token_admission_rejected_across_controller_routes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_readonly_session_render_offline_fallback_skips_network_probe_and_sqlite_writes",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_run_goldens_cli_mutual_exclusion_and_output_verification",
+      "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_4_2_pure_d5_deletion_bucket_index_parity",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f1_ui_pure_history_empty_and_unicode_whitespace",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f21_f22_ui_pure_retext_operation_revision_reconciliation",
       "tests/integration/test_controller_auth_security_and_readonly.py::test_save_admission_f23_f26_http_tag_fingerprint_and_coordinate_admission",
@@ -11800,6 +11859,7 @@
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_same_cell_conflict_races_edit_and_delete_coord_a_equals_coord_b",
       "tests/integration/test_controller_reword_retext_and_races.py::test_property_session_arbiter_races_and_save_receipts_seeded",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f14",
+      "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_4_4_http_f6_recovery_status_contract",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f10_http_stale_word_id_and_undo_restore_collision",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f14_http_same_view_write_ordering",
       "tests/integration/test_controller_reword_retext_and_races.py::test_save_admission_f16_http_concurrent_same_field_conflict_and_controls",

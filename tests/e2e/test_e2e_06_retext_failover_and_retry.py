@@ -618,7 +618,10 @@ def test_save_admission_f21_f22_ui_late_reply_reconciles_sse_active_and_dropped(
         e2e_world.open_desk(page_c, zid2, wait_sse=True)
 
         held_2: list = []
-        e2e_page.route("**/session/retext", lambda route: held_2.append(route), times=1)
+        e2e_page.route(
+            "**/session/retext",
+            lambda route: held_2.append(route) if not held_2 else route.continue_(),
+        )
         try:
             e2e_page.get_by_test_id("kw-btn-retext").click()
             _wait_for_held_route(e2e_page, held_2, 1)
@@ -673,7 +676,10 @@ def test_save_admission_f21_f22_ui_late_reply_reconciles_sse_active_and_dropped(
             e2e_world.open_desk(page_d, zid3, wait_sse=True)
 
             held_3: list = []
-            e2e_page.route("**/session/retext", lambda route: held_3.append(route), times=1)
+            e2e_page.route(
+                "**/session/retext",
+                lambda route: held_3.append(route) if not held_3 else route.continue_(),
+            )
             try:
                 e2e_page.get_by_test_id("kw-btn-retext").click()
                 _wait_for_held_route(e2e_page, held_3, 1)

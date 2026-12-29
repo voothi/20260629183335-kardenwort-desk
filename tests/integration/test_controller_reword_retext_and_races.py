@@ -6147,3 +6147,91 @@ def test_save_admission_2a_positions_overview_word_id_projection_and_pipelined_f
             }],
         })
         assert st_bexp == 400 and pay_bexp.get("error_code") == "INVALID_PAYLOAD"
+
+
+def test_save_admission_4_4_http_f6_recovery_status_contract(tmp_path: Path) -> None:
+    """Task 4.4 HTTP F6 recovery: uncommitted, in-flight, committed mixed batch, and concurrent divergence."""
+    with _reword_world(tmp_path, backend="sqlite") as env:
+        db_path = Path(env.paths["sqlite_db_path"])
+        owner = "20261228204401"
+        rows = [
+            ["0", "Haus", "Haus", "dom", "1", "Das Haus.", "Dom.", "", "", "1"],
+            ["0", "Baum", "Baum", "derevo", "2", "Der Baum.", "Derevo.", "", "", "0"],
+        ]
+        _step724_http_seed_session(env, owner, rows)
+        words0, _, _ = _step724_http_cold_state(db_path, owner)
+        id_haus = words0[0]["id"]
+        cid = "kw-f6-client-a"
+
+        # 1. Proven non-commit baseline before any write
+        st0, p0 = _get_json(env.port, f"/session/status?zid={owner}&committed=1&client_id={cid}")
+        assert st0 == 200 and p0["data"]["client_last_save_seq"] == 0
+        assert p0["data"]["client_in_flight_save_seqs"] == []
+        assert p0["data"]["rows"]["0"]["word_id"] == id_haus
+        assert p0["data"]["rows"]["0"]["lemma"] == "Haus" and p0["data"]["rows"]["0"]["trans"] == "dom"
+
+        # 2. In-flight save seq surfaces in client_in_flight_save_seqs while save_session holds gate
+        import kardenwort_controller as ctrl_mod
+
+        entered = threading.Event()
+        release = threading.Event()
+        orig_core = ctrl_mod.core_edit_save
+
+        def _gated_core(*args: Any, **kwargs: Any) -> Any:
+            entered.set()
+            release.wait(10.0)
+            return orig_core(*args, **kwargs)
+
+        box: dict[str, Any] = {}
+
+        def _do_mixed_save() -> None:
+            box["res"] = _post_json(env.port, "/session/save", {
+                "session_zid": owner, "language": "de",
+                "client_id": cid, "client_save_seq": 1,
+                "deltas": [
+                    {"row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                     "target_lemma": "Haus", "column": "WordSource", "value": "Heim", "expected_value": "Haus"},
+                    {"row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                     "target_lemma": "Haus", "column": "WordDestination", "value": "dom-2", "expected_value": "dom"},
+                ],
+            })
+
+        ctrl_mod.core_edit_save = _gated_core
+        t = threading.Thread(target=_do_mixed_save)
+        try:
+            t.start()
+            assert entered.wait(5.0), "Mixed save did not enter core_edit_save"
+            st_mid, p_mid = _get_json(env.port, f"/session/status?zid={owner}&committed=1&client_id={cid}")
+            assert st_mid == 200
+            assert 1 in p_mid["data"]["client_in_flight_save_seqs"], p_mid["data"]
+            assert p_mid["data"]["client_last_save_seq"] == 0
+        finally:
+            release.set()
+            t.join(timeout=10.0)
+            ctrl_mod.core_edit_save = orig_core
+
+        assert box["res"][0] == 200, box["res"]
+
+        # 3. Settled mixed batch proves commit with updated word_id row values and empty in-flight set
+        st_done, p_done = _get_json(env.port, f"/session/status?zid={owner}&committed=1&client_id={cid}")
+        assert st_done == 200
+        assert p_done["data"]["client_last_save_seq"] == 1
+        assert p_done["data"]["client_in_flight_save_seqs"] == []
+        assert p_done["data"]["rows"]["0"]["word_id"] == id_haus
+        assert p_done["data"]["rows"]["0"]["lemma"] == "Heim"
+        assert p_done["data"]["rows"]["0"]["trans"] == "dom-2"
+
+        # 4. Concurrent divergence from another view surfaces durable Schloss while keeping cid seq=1
+        st_other, _ = _post_json(env.port, "/session/save", {
+            "session_zid": owner, "language": "de",
+            "client_id": "kw-f6-client-b", "client_save_seq": 1,
+            "deltas": [{
+                "row_id": 0, "word_id": id_haus, "sentence_idx": 1, "token_order": 0,
+                "target_lemma": "Heim", "column": "WordSource", "value": "Schloss", "expected_value": "Heim",
+            }],
+        })
+        assert st_other == 200
+        st_div, p_div = _get_json(env.port, f"/session/status?zid={owner}&committed=1&client_id={cid}")
+        assert st_div == 200
+        assert p_div["data"]["client_last_save_seq"] == 1
+        assert p_div["data"]["rows"]["0"]["lemma"] == "Schloss"

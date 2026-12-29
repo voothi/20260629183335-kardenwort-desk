@@ -2989,6 +2989,8 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "saveHistDelItemHeaderMatches",
         "saveHistDelIsLegacyEcho",
         "saveHistDelItemMatches",
+        "saveHistDelIndexReturned",
+        "saveHistDelFindMatch",
         "saveHistDelMatchPairs",
         "saveHistDelCloneRecord",
         "saveHistDelAttachPair",
@@ -2996,6 +2998,7 @@ _GOVERNED_JS_SLICES: dict[str, tuple[str, ...]] = {
         "saveHistDelDeltaOcc",
         "saveHistDelCollectRestoring",
         "saveHistDelIsDeferred",
+        "saveHistDelOrderBatch",
         "saveHistDelPlanSaveBatch",
     ),
     "web/js/features/save-history.js": (

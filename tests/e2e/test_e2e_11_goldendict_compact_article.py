@@ -284,7 +284,10 @@ def test_save_admission_f18_ui_compact_article_tagqueue_drift_stops_export(
     expect(e2e_page.get_by_test_id("kw-dict-article")).to_have_attribute("data-kw-article-bound", "1")
 
     held_ok: list = []
-    e2e_page.route("**/api/v1/tag", lambda route: held_ok.append(route), times=1)
+    e2e_page.route(
+        "**/api/v1/tag",
+        lambda route: held_ok.append(route) if not held_ok else route.continue_(),
+    )
     try:
         bei_cb_ok = e2e_page.locator('[data-testid="kw-dict-row"]').filter(
             has=e2e_page.locator(".col-lemma", has_text="bei")
@@ -423,7 +426,7 @@ def test_save_admission_f23_f26_ui_compact_article_invalid_tag_acks_never_mark_s
         def _fulfill_tag(route) -> None:
             route.fulfill(status=spec["status"], body=body_str, content_type=spec["content_type"])
 
-        e2e_page.route("**/api/v1/tag", _fulfill_tag, times=1)
+        e2e_page.route("**/api/v1/tag", _fulfill_tag)
         try:
             with e2e_page.expect_response(lambda r: "/api/v1/tag" in r.url):
                 first_cb.click()
@@ -488,7 +491,6 @@ def test_save_admission_f23_f26_ui_compact_article_invalid_export_acks_and_lost_
     e2e_page.route(
         "**/api/v1/export",
         lambda route: route.fulfill(status=200, json={"status": "success", "data": {}}),
-        times=1,
     )
     try:
         with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url):
@@ -510,7 +512,6 @@ def test_save_admission_f23_f26_ui_compact_article_invalid_export_acks_and_lost_
                 "data": {"session_zid": "20241101120000", "exported_count": 42, "delivery_state": "nonsense"},
             },
         ),
-        times=1,
     )
     try:
         with e2e_page.expect_response(lambda r: "/api/v1/export" in r.url):
@@ -532,7 +533,7 @@ def test_save_admission_f23_f26_ui_compact_article_invalid_export_acks_and_lost_
         captured_real.append((real.status, (real.json().get("data") or {}).get("delivery_state")))
         route.abort("failed")
 
-    e2e_page.route("**/api/v1/export", _drop_after_commit, times=1)
+    e2e_page.route("**/api/v1/export", _drop_after_commit)
     try:
         export_btn.click()
         expect(export_btn).to_be_enabled()

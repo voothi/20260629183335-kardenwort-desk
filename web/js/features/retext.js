@@ -166,8 +166,12 @@
             var replySeq = parseSeq(result.payload);
             return Boolean(item.foreignSeen) || (replySeq !== null && (highestSeq[item.origin.session] || 0) > replySeq);
         }
-        function handleReconcileError(item, result, err) {
+        function isSupersededRead(err) {
+            return Boolean(err && err.name === 'StaleStatusRead');
+        }
+        function handleReconcileError(item, result, err, attempt) {
             if (!active(item)) return;
+            if (isSupersededRead(err) && attempt < 2) return reconcile(item, result, attempt + 1);
             if (knownStale(item, result)) {
                 finish(item, {phase:'saved_view_failed',message:'Re-text saved; view refresh required: ' + options.error(err)});
                 return;
@@ -178,12 +182,13 @@
             if (!hasReconcilePort(options)) return false;
             return Boolean(item.foreignSeen) || parseSeq(result.payload) !== null || (highestSeq[item.origin.session] || 0) > 0;
         }
-        function reconcile(item, result) {
+        function reconcile(item, result, attempt) {
             if (!shouldReconcile(item, result)) return apply(item, result);
+            var tries = attempt || 0;
             return Promise.resolve().then(function() { return options.read(item.origin); }).then(function(response) {
                 return resolveReconciled(item, result, response);
             }, function(err) {
-                return handleReconcileError(item, result, err);
+                return handleReconcileError(item, result, err, tries);
             });
         }
         function receive(item, response) {

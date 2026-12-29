@@ -125,7 +125,10 @@ def test_save_admission_f17_ui_reword_card_switch_and_selection_drift_during_sav
     edit_cell(e2e_page, "kw-cell-translation", "before-reword")
     held: list = []
     reword_reqs: list[dict] = []
-    e2e_page.route("**/session/save", lambda route: held.append(route), times=1)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held.append(route) if not held else route.continue_(),
+    )
     e2e_page.on(
         "request",
         lambda req: reword_reqs.append(req.post_data_json or {})
@@ -252,18 +255,23 @@ def test_save_admission_f17_ui_reword_save_controls_and_update_retext_origin(
             content_type="application/json",
             body='{"status":"error","error_code":"INVALID_PAYLOAD","message":"rejected"}',
         ),
-        times=1,
     )
-    e2e_page.get_by_test_id("kw-btn-reword").click()
-    wait_idle(e2e_page)
-    e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    try:
+        e2e_page.get_by_test_id("kw-btn-reword").click()
+        wait_idle(e2e_page)
+        e2e_page.evaluate("() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))")
+    finally:
+        e2e_page.unroute("**/session/save")
     assert blocked_rw == [], blocked_rw
     assert sorted_words(e2e_world, zid_blk)[0]["word_destination"] == "дом"
 
     # Uncertain Save (server commits, delivery aborted) also blocks Re-word
     edit_cell(e2e_page, "kw-cell-translation", "uncertain-draft")
     held_u: list = []
-    e2e_page.route("**/session/save", lambda route: held_u.append(route), times=1)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_u.append(route) if not held_u else route.continue_(),
+    )
     try:
         e2e_page.get_by_test_id("kw-btn-reword").click()
         wait_held(e2e_page, held_u, 1)
@@ -283,7 +291,10 @@ def test_save_admission_f17_ui_reword_save_controls_and_update_retext_origin(
     e2e_world.open_desk(e2e_page, zid_rt, wait_sse=True)
     edit_cell(e2e_page, "kw-cell-translation", "edit-before-retext")
     held_rt: list = []
-    e2e_page.route("**/session/save", lambda route: held_rt.append(route), times=1)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_rt.append(route) if not held_rt else route.continue_(),
+    )
     try:
         e2e_page.get_by_test_id("kw-btn-retext").click()
         wait_held(e2e_page, held_rt, 1)
@@ -302,7 +313,10 @@ def test_save_admission_f17_ui_reword_save_controls_and_update_retext_origin(
     e2e_page.get_by_test_id("kw-tab-chip-2").click()
     edit_cell(e2e_page, "kw-cell-translation", "edit-before-update")
     held_up: list = []
-    e2e_page.route("**/session/save", lambda route: held_up.append(route), times=1)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_up.append(route) if not held_up else route.continue_(),
+    )
     try:
         e2e_page.locator("#kw-btn-update").click()
         wait_held(e2e_page, held_up, 1)
@@ -434,7 +448,10 @@ def test_save_admission_f19_ui_reload_control_and_newer_draft_during_reword(
     e2e_world.flush_pending_saves(e2e_page)
 
     held: list = []
-    e2e_page.route("**/session/reword", lambda route: held.append(route), times=1)
+    e2e_page.route(
+        "**/session/reword",
+        lambda route: held.append(route) if not held else route.continue_(),
+    )
     try:
         e2e_page.get_by_test_id("kw-btn-reword").click()
         wait_held(e2e_page, held, 1)

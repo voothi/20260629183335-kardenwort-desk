@@ -94,18 +94,40 @@
         return saveHistDelRestoreArrayValid(delta, item.restore, expNorm, legacyEcho, sessionZid, helpers);
     }
 
+    function saveHistDelIndexReturned(returned) {
+        var buckets = Object.create(null);
+        for (var j = 0; j < returned.length; j++) {
+            var item = returned[j];
+            if (!saveHistDelPlainObject(item)) continue;
+            if (typeof item.sentence_idx === 'object' || typeof item.token_order === 'object') continue;
+            var key = String(item.sentence_idx) + ':' + String(item.token_order);
+            if (!buckets[key]) buckets[key] = [];
+            buckets[key].push(j);
+        }
+        return buckets;
+    }
+
+    function saveHistDelFindMatch(delta, bucket, returned, used, rename, sessionZid, helpers) {
+        if (!bucket) return -1;
+        var matchIdx = -1;
+        for (var k = 0; k < bucket.length; k++) {
+            var idx = bucket[k];
+            if (!saveHistDelItemMatches(delta, returned[idx], rename, sessionZid, helpers)) continue;
+            if (matchIdx !== -1 || used[idx]) throw new Error('Ambiguous or duplicate deletion acknowledgement item');
+            matchIdx = idx;
+        }
+        return matchIdx;
+    }
+
     function saveHistDelMatchPairs(delDeltas, returned, renames, sessionZid, helpers) {
+        var buckets = saveHistDelIndexReturned(returned);
         var used = Object.create(null);
         var pairs = [];
         for (var i = 0; i < delDeltas.length; i++) {
             var delta = delDeltas[i];
             var rename = renames[helpers.occIdentity(delta.sentence_idx, delta.token_order, delta.target_lemma, delta.row_id)];
-            var matchIdx = -1;
-            for (var j = 0; j < returned.length; j++) {
-                if (!saveHistDelItemMatches(delta, returned[j], rename, sessionZid, helpers)) continue;
-                if (matchIdx !== -1 || used[j]) throw new Error('Ambiguous or duplicate deletion acknowledgement item');
-                matchIdx = j;
-            }
+            var key = String(delta.sentence_idx) + ':' + String(delta.token_order);
+            var matchIdx = saveHistDelFindMatch(delta, buckets[key], returned, used, rename, sessionZid, helpers);
             if (matchIdx === -1) throw new Error('Deletion acknowledgement item mismatch');
             used[matchIdx] = true;
             pairs.push({ delta: delta, item: returned[matchIdx], rename: rename });

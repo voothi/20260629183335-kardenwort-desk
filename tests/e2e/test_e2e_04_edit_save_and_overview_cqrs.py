@@ -128,6 +128,13 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
     finally:
         e2e_page.unroute("**/session/save")
 
+    # Reconcile unresolved ordinary Save from Step 1 (authoritative status proves uncommitted) before deliberate retry
+    with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function(
+        "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+    )
+
     # 2. Delayed HTTP 200 with WRONG owner (base prefix only) while a newer edit arrives in flight
     e2e_page.evaluate(
         """(wrongZid) => {
@@ -183,9 +190,20 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
         for w in sorted(e2e_world.get_words(twin_zid), key=lambda w: w["sentence_index"])
     ] == ["дом", "дерево"]
 
-    # 3. Dependent action (Export) is blocked if Save acknowledgement returns wrong owner
+    # 3. Dependent action (Export) is blocked while Save outcome is unresolved AND if a fresh Save returns wrong owner
     export_requests: list[str] = []
     e2e_page.on("request", lambda req: export_requests.append(req.url) if "/session/export" in req.url else None)
+    e2e_page.get_by_test_id("kw-btn-export").click()
+    e2e_page.wait_for_function("() => window.isDirty() === true")
+    assert export_requests == []
+
+    # Reconcile unresolved ordinary Save from Step 2 before testing Export -> wrong-owner Save ack
+    with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function(
+        "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+    )
+
     e2e_page.route(
         "**/session/save",
         lambda route: route.fulfill(
@@ -201,6 +219,13 @@ def test_e2e_04_step722_save_ack_owner_mismatch_delayed_newer_edits_and_native_b
         assert export_requests == []
     finally:
         e2e_page.unroute("**/session/save")
+
+    # Reconcile unresolved ordinary Save from Step 3 before Step 4's deliberate real Save
+    with e2e_page.expect_response(lambda r: "/session/status" in r.url and r.status == 200):
+        save_btn.click()
+    e2e_page.wait_for_function(
+        "() => window.isDirty() === true && !document.querySelector('[data-testid=\"kw-btn-save\"]').disabled"
+    )
 
     # 4. Delayed VALID matching reply clears ONLY submitted changes, preserving a newer edit made in flight
     e2e_page.get_by_test_id("kw-tab-chip-2").click()
@@ -1890,3 +1915,232 @@ def test_save_admission_f14_ui_navigation_and_visibility_write_ordering(
     with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
         save_btn.click()
     assert _sorted_words(e2e_world, zid_vis)[0]["word_destination"] == "vis-draft"
+
+
+def test_save_admission_4_4_ui_f6_deep_matrix_noncommit_readfail_divergence_stalemount_mixed(
+    e2e_world: E2EWorld,
+    e2e_page,
+) -> None:
+    """Task 4.4 F6 deep UI matrix: proven non-commit, read fail, concurrent divergence, stale mount & mixed batch."""
+    # 1. Proven non-commit: abort /session/save before reaching server, type Villa, reconcile -> saves Haus->Villa once
+    zid_nc = e2e_world.seed_two_sentence_session("20261228060441")
+    e2e_world.open_desk(e2e_page, zid_nc, wait_sse=True)
+    save_btn = e2e_page.get_by_test_id("kw-btn-save")
+    lemma_cell = e2e_page.get_by_test_id("kw-cell-lemma").first
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    e2e_page.route("**/session/save", lambda route: route.abort("failed"))
+    try:
+        save_btn.click()
+        _wait_save_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_nc)] == ["Haus", "Baum"]
+    assert e2e_page.evaluate("() => window.isDirty()") is True
+
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+    nc_saves: list[tuple[int, list[dict]]] = []
+
+    def _cap_nc(route):
+        body = route.request.post_data_json or {}
+        resp = route.fetch()
+        nc_saves.append((resp.status, list(body.get("deltas") or [])))
+        route.fulfill(response=resp)
+
+    e2e_page.route("**/session/save", _cap_nc)
+    try:
+        # First click reconciles proven non-commit (0 save writes during status check)
+        save_btn.click()
+        _wait_save_idle(e2e_page)
+        assert nc_saves == [], f"Reconciliation must verify status before sending write: {nc_saves}"
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        # Deliberate Save now targets original Haus -> Villa cleanly once
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        _wait_save_idle(e2e_page)
+        assert len(nc_saves) == 1 and nc_saves[0][0] == 200
+        assert nc_saves[0][1][0]["target_lemma"] == "Haus" and nc_saves[0][1][0]["value"] == "Villa"
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid_nc)] == ["Villa", "Baum"]
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # 2. Read failure during reconciliation: 0 blind retries, Villa preserved, Delete blocked; recovers cleanly
+    zid_rf = e2e_world.seed_two_sentence_session("20261228060442")
+    e2e_world.open_desk(e2e_page, zid_rf, wait_sse=True)
+    row0_rf = e2e_page.locator('[data-testid="kw-lemma-row"][data-row-id="0"]')
+    row0_rf.click()
+    e2e_world.flush_pending_saves(e2e_page)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+
+    held_rf: list = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_rf.append(route) if not held_rf else route.continue_(),
+    )
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held_rf, 1)
+        assert held_rf[0].fetch().status == 200
+        held_rf[0].abort("failed")
+        _wait_save_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+
+    rf_saves: list[dict] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (rf_saves.append(route.request.post_data_json or {}), route.abort("failed")),
+    )
+    e2e_page.route(
+        "**/session/status*",
+        lambda route: route.fulfill(
+            status=503,
+            content_type="application/json",
+            body='{"status":"error","error_code":"SERVER_ERROR","message":"read down"}',
+        ),
+    )
+    try:
+        save_btn.click()
+        _wait_save_idle(e2e_page)
+        assert rf_saves == [], f"Read failure must never trigger blind Save retry: {rf_saves}"
+        expect(lemma_cell).to_have_text("Villa")
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        # Dependent Delete stays blocked while reconciliation fails
+        e2e_page.get_by_test_id("kw-btn-delete").click()
+        expect(row0_rf).to_be_visible()
+    finally:
+        e2e_page.unroute("**/session/status*")
+        e2e_page.unroute("**/session/save")
+
+    # Once status read recovers, reconcile adopts Heim and deliberate Save persists Villa
+    save_btn.click()
+    _wait_save_idle(e2e_page)
+    with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+        save_btn.click()
+    _wait_save_idle(e2e_page)
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_rf)] == ["Villa", "Baum"]
+
+    # 3. Concurrent divergence: durable row changed to Schloss externally -> 0 blind saves, Villa retained
+    zid_dv = e2e_world.seed_two_sentence_session("20261228060443")
+    e2e_world.open_desk(e2e_page, zid_dv, wait_sse=True)
+    w_dv0 = _sorted_words(e2e_world, zid_dv)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    held_dv: list = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_dv.append(route) if not held_dv else route.continue_(),
+    )
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held_dv, 1)
+        assert held_dv[0].fetch().status == 200
+        held_dv[0].abort("failed")
+        _wait_save_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # Another view mutates Heim -> Schloss directly against controller
+    st_ext, _ = e2e_world.api_request("POST", "/session/save", {
+        "session_zid": zid_dv, "language": "de",
+        "client_id": "kw-other-div", "client_save_seq": 1,
+        "deltas": [{
+            "row_id": 0, "word_id": w_dv0[0]["id"], "sentence_idx": 1, "token_order": 0,
+            "target_lemma": "Heim", "column": "WordSource", "value": "Schloss", "expected_value": "Heim",
+        }],
+    })
+    assert st_ext == 200
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+
+    dv_saves: list[dict] = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: (dv_saves.append(route.request.post_data_json or {}), route.abort("failed")),
+    )
+    try:
+        save_btn.click()
+        _wait_save_idle(e2e_page)
+        assert dv_saves == [], f"Concurrent divergence must block automatic retry: {dv_saves}"
+        expect(lemma_cell).to_have_text("Villa")
+        assert e2e_page.evaluate("() => window.isDirty()") is True
+        assert [w["lemma"] for w in _sorted_words(e2e_world, zid_dv)] == ["Schloss", "Baum"]
+    finally:
+        e2e_page.unroute("**/session/save")
+
+    # 4. Stale mount: dropped reply for Session 1 after navigating to Session 2 cannot poison Session 2
+    zid_m1 = e2e_world.seed_two_sentence_session("20261228060444")
+    zid_m2 = e2e_world.seed_two_sentence_session("20261228060445")
+    e2e_world.open_desk(e2e_page, zid_m1, wait_sse=True)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    held_m1: list = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_m1.append(route) if not held_m1 else route.continue_(),
+    )
+    try:
+        e2e_page.evaluate("() => { window.__f6StaleP = window.onSaveClick(false); }")
+        _wait_for_held_route(e2e_page, held_m1, 1)
+        assert held_m1[0].fetch().status == 200
+        e2e_world.open_desk(e2e_page, zid_m2, wait_sse=True)
+        try:
+            held_m1[0].abort("failed")
+        except Exception:
+            pass
+    finally:
+        e2e_page.unroute("**/session/save")
+    assert e2e_page.evaluate("() => window.isDirty()") is False
+    expect(e2e_page.get_by_test_id("kw-btn-save")).to_be_disabled()
+    assert [w["lemma"] for w in _sorted_words(e2e_world, zid_m2)] == ["Haus", "Baum"]
+
+    # 5. Lost reply during mixed batch (WordSource + WordDestination): adopts both, saves only remaining Heim->Villa
+    zid_mx = e2e_world.seed_two_sentence_session("20261228060446")
+    e2e_world.open_desk(e2e_page, zid_mx, wait_sse=True)
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Heim")
+    _edit_cell_and_enter(e2e_page, "kw-cell-translation", "дом-2")
+    held_mx: list = []
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held_mx.append(route) if not held_mx else route.continue_(),
+    )
+    try:
+        save_btn.click()
+        _wait_for_held_route(e2e_page, held_mx, 1)
+        assert held_mx[0].fetch().status == 200
+        held_mx[0].abort("failed")
+        _wait_save_idle(e2e_page)
+    finally:
+        e2e_page.unroute("**/session/save")
+    _edit_cell_and_enter(e2e_page, "kw-cell-lemma", "Villa")
+
+    mx_saves: list[list[dict]] = []
+
+    def _cap_mx(route):
+        body = route.request.post_data_json or {}
+        resp = route.fetch()
+        mx_saves.append(list(body.get("deltas") or []))
+        route.fulfill(response=resp)
+
+    e2e_page.route("**/session/save", _cap_mx)
+    try:
+        save_btn.click()
+        _wait_save_idle(e2e_page)
+        assert mx_saves == []
+        pending_mx = _pending_deltas(e2e_page)
+        assert len(pending_mx) == 1 and pending_mx[0]["column"] == "WordSource"
+        assert pending_mx[0]["target_lemma"] == "Heim" and pending_mx[0]["value"] == "Villa"
+        with e2e_page.expect_response(lambda r: "/session/save" in r.url and r.status == 200):
+            save_btn.click()
+        _wait_save_idle(e2e_page)
+        assert len(mx_saves) == 1 and len(mx_saves[0]) == 1
+        assert mx_saves[0][0]["target_lemma"] == "Heim" and mx_saves[0][0]["value"] == "Villa"
+        w_mx = _sorted_words(e2e_world, zid_mx)
+        assert w_mx[0]["lemma"] == "Villa" and w_mx[0]["word_destination"] == "дом-2"
+        # Undo reverses Villa->Heim cleanly without losing committed дом-2
+        _press_history_shortcut_outside_editor(e2e_page, "Control+z")
+        expect(lemma_cell).to_have_text("Heim")
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом-2")
+        e2e_world.reload_desk(e2e_page)
+        expect(e2e_page.get_by_test_id("kw-cell-lemma").first).to_have_text("Villa")
+        expect(e2e_page.get_by_test_id("kw-cell-translation").first).to_have_text("дом-2")
+    finally:
+        e2e_page.unroute("**/session/save")

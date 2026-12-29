@@ -2952,7 +2952,10 @@ def test_save_admission_f18_ui_valid_export_resend_rename_and_post_delete_contro
     _edit_cell_and_enter(e2e_page, "kw-cell-translation", "edited-pri", row_index=0)
 
     held: list = []
-    e2e_page.route("**/session/save", lambda route: held.append(route), times=1)
+    e2e_page.route(
+        "**/session/save",
+        lambda route: held.append(route) if not held else route.continue_(),
+    )
     try:
         e2e_page.get_by_test_id("kw-btn-export").click()
         _wait_for_held_route(e2e_page, held, 1)
@@ -2986,11 +2989,13 @@ def test_save_admission_f18_ui_valid_export_resend_rename_and_post_delete_contro
     e2e_page.route(
         "**/session/export",
         lambda route: route.fulfill(status=502, content_type="text/plain", body="gateway error"),
-        times=1,
     )
-    e2e_page.get_by_test_id("kw-btn-export").click()
-    resend3 = e2e_page.get_by_test_id("kw-export-resend")
-    expect(resend3).to_be_visible()
+    try:
+        e2e_page.get_by_test_id("kw-btn-export").click()
+        resend3 = e2e_page.get_by_test_id("kw-export-resend")
+        expect(resend3).to_be_visible()
+    finally:
+        e2e_page.unroute("**/session/export")
     with e2e_page.expect_response(lambda r: "/session/export" in r.url and r.status == 200):
         resend3.click()
     assert _tsv_rows_for_zid(zid3) == [("bei", "pri")]
