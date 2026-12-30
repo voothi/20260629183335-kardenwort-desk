@@ -19,6 +19,7 @@ import kardenwort_secrets as secrets_store
 import kardenwort_state_contract as state_contract
 import kardenwort_state_runtime as state_runtime
 import kardenwort_theme as theme_contract
+import kardenwort_workspace_paths as workspace_paths
 
 
 # ---------------------------------------------------------------------------
@@ -5368,3 +5369,193 @@ def test_save_admission_2b_pure_contracts_reword_export_sentinel_and_tag() -> No
             targets=[{"sentence_idx": 1, "token_order": 0, "target_lemma": "neben", "word_id": 101}],
             row_word_ids=None,
         )
+
+
+# ---------------------------------------------------------------------------
+# Step 8 Phase 1: Pure workspace-root path resolver contracts (zero mocks/I/O)
+# ---------------------------------------------------------------------------
+
+
+def test_workspace_paths_monorepo_detection_components_and_venvs():
+    """Step 8 Task 1.2: Monorepo root, worktree isolation, component lookup, and venv resolution."""
+    mono_win = PureWindowsPath("U:/voothi/20261220134408-kardenwort-purple")
+    desk_win = mono_win / "apps" / "desk"
+    existing_win = frozenset({
+        desk_win / "kardenwort_desk.py",
+        mono_win / "packages",
+        mono_win / "vendor",
+    })
+    assert workspace_paths.detect_monorepo_root(desk_win, env={}, path_exists=existing_win.__contains__) == mono_win
+    assert (
+        workspace_paths.detect_monorepo_root(
+            desk_win / "tests" / "unit",
+            env={},
+            path_exists=existing_win.__contains__,
+        )
+        == mono_win
+    )
+
+    layout = workspace_paths.resolve_workspace_layout(desk_win, env={}, path_exists=existing_win.__contains__)
+    assert layout.is_monorepo is True
+    assert layout.monorepo_root == mono_win
+    assert layout.desk_root == desk_win
+
+    # Isolated git worktree resolves strictly to worktree-local sources (never primary checkout)
+    wt_posix = PurePosixPath("/worktrees/step8-wt1")
+    wt_desk = wt_posix / "apps" / "desk"
+    existing_wt = frozenset({wt_desk / "kardenwort_desk.py", wt_posix / "packages"})
+    assert (
+        workspace_paths.resolve_component_path("core_nlp", wt_desk, env={}, path_exists=existing_wt.__contains__)
+        == wt_posix / "packages" / "core-nlp"
+    )
+    assert (
+        workspace_paths.resolve_component_path(
+            "deep_translator_server",
+            wt_desk,
+            env={},
+            path_exists=existing_wt.__contains__,
+        )
+        == wt_posix / "vendor" / "deep-translator" / "server"
+    )
+    assert (
+        workspace_paths.resolve_component_path(
+            "deep_translator_lib",
+            wt_desk,
+            env={},
+            path_exists=existing_wt.__contains__,
+        )
+        == wt_posix / "vendor" / "deep-translator" / "lib"
+    )
+    assert (
+        workspace_paths.resolve_component_path("ahk_host", wt_desk, env={}, path_exists=existing_wt.__contains__)
+        == wt_posix / "apps" / "ahk-host"
+    )
+
+    # All registered multi-Python venvs resolve cleanly under .venvs/ and honor KARDENWORT_VENVS_ROOT
+    for venv_name in ("desk-313", "argos-312", "spacy-39", "core-312"):
+        py_path = workspace_paths.resolve_venv_python(
+            venv_name, desk_win, env={}, path_exists=existing_win.__contains__
+        )
+        assert py_path == mono_win / ".venvs" / venv_name / "Scripts" / "python.exe"
+
+    custom_venvs = PureWindowsPath("D:/shared-venvs")
+    assert (
+        workspace_paths.resolve_venv_python(
+            "desk-313",
+            desk_win,
+            env={"KARDENWORT_VENVS_ROOT": str(custom_venvs)},
+            path_exists=existing_win.__contains__,
+        )
+        == custom_venvs / "desk-313" / "Scripts" / "python.exe"
+    )
+
+    # Standalone checkout returns None and fails fast without explicit override or fallback
+    standalone = PureWindowsPath("U:/voothi/20260629183335-kardenwort-desk")
+    no_exists = frozenset().__contains__
+    standalone_layout = workspace_paths.resolve_workspace_layout(standalone, env={}, path_exists=no_exists)
+    assert standalone_layout.is_monorepo is False
+    assert standalone_layout.monorepo_root is None
+    assert standalone_layout.desk_root == standalone
+    with pytest.raises(ValueError, match="Cannot resolve workspace component"):
+        workspace_paths.resolve_component_path("core_nlp", standalone, env={}, path_exists=no_exists)
+
+    # Precedence: explicit_override > env var > monorepo root > fallback_dir
+    assert (
+        workspace_paths.resolve_component_path(
+            "ahk_host",
+            desk_win,
+            env={"KARDENWORT_NATIVE_REPO": "D:/env-ahk"},
+            path_exists=existing_win.__contains__,
+            explicit_override="D:/explicit-ahk",
+        )
+        == PureWindowsPath("D:/explicit-ahk")
+    )
+    assert (
+        workspace_paths.resolve_component_path(
+            "ahk_host",
+            desk_win,
+            env={"KARDENWORT_NATIVE_REPO": "D:/env-ahk"},
+            path_exists=existing_win.__contains__,
+        )
+        == PureWindowsPath("D:/env-ahk")
+    )
+    assert (
+        workspace_paths.resolve_component_path(
+            "core_nlp",
+            standalone,
+            env={},
+            path_exists=no_exists,
+            fallback_dir=standalone,
+        )
+        == standalone
+    )
+
+
+def test_workspace_paths_config_env_sidecars_and_fail_fast_guards():
+    """Step 8 Task 1.2: Environment path resolution, sidecar paths, and fail-fast validation."""
+    mono = PureWindowsPath("U:/voothi/20261220134408-kardenwort-purple")
+    desk_dir = mono / "apps" / "desk"
+    existing = frozenset({
+        desk_dir / "kardenwort_desk.py",
+        mono / "packages",
+        mono / "vendor" / "deep-translator" / "server" / "translate_server.py",
+        mono / "apps" / "intellifiller" / "IntelliFiller" / "headless_entrypoint.py",
+    })
+
+    # Explicit relative and absolute config paths resolve cleanly; empty falls back to monorepo defaults
+    assert (
+        workspace_paths.resolve_config_environment_path(
+            "kardenwort_workspace", "../../packages/core-nlp", desk_dir, env={}, path_exists=existing.__contains__
+        )
+        == desk_dir / "../../packages/core-nlp"
+    )
+    assert (
+        workspace_paths.resolve_config_environment_path(
+            "kardenwort_workspace", "", desk_dir, env={}, path_exists=existing.__contains__
+        )
+        == mono / "packages" / "core-nlp"
+    )
+    assert (
+        workspace_paths.resolve_config_environment_path(
+            "unknown_key", "", desk_dir, env={}, path_exists=existing.__contains__
+        )
+        is None
+    )
+
+    # Monorepo sidecar resolution uses monorepo-relative paths with zero sibling escapes
+    sidecars = workspace_paths.resolve_sidecar_paths(desk_dir, {}, env={}, path_exists=existing.__contains__)
+    assert sidecars.kardenwort_workspace == mono / "packages" / "core-nlp"
+    assert sidecars.spacy_script == mono / "packages" / "core-nlp" / "src" / "kardenwort" / "server" / "spacy_server.py"
+    assert sidecars.translation_script == mono / "vendor" / "deep-translator" / "server" / "translate_server.py"
+    assert sidecars.intellifiller_script == mono / "apps" / "intellifiller" / "IntelliFiller" / "headless_entrypoint.py"
+
+    # Standalone transition checkout honors configured resolved_paths without hardcoded sibling escapes
+    standalone_desk = PureWindowsPath("U:/voothi/standalone-desk")
+    cfg_ws = PureWindowsPath("U:/voothi/custom-core")
+    cfg_google = PureWindowsPath("U:/voothi/custom-translator/translate_google.py")
+    cfg_intelli = PureWindowsPath("U:/voothi/custom-intelli/IntelliFiller/headless_entrypoint.py")
+    standalone_existing = frozenset({cfg_intelli})
+    standalone_sidecars = workspace_paths.resolve_sidecar_paths(
+        standalone_desk,
+        {
+            "kardenwort_workspace": cfg_ws,
+            "translate_google_script": cfg_google,
+            "intellifiller_headless": cfg_intelli,
+        },
+        env={},
+        path_exists=standalone_existing.__contains__,
+    )
+    assert standalone_sidecars.kardenwort_workspace == cfg_ws
+    assert standalone_sidecars.translation_script == PureWindowsPath("U:/voothi/custom-translator/translate_server.py")
+    assert standalone_sidecars.intellifiller_script == cfg_intelli
+
+    # Fail-fast on unknown component, unknown venv, and multiline path injection
+    with pytest.raises(ValueError, match="Unknown workspace component"):
+        workspace_paths.resolve_component_path("nonexistent", desk_dir, env={}, path_exists=existing.__contains__)
+    with pytest.raises(ValueError, match="Unknown workspace virtualenv"):
+        workspace_paths.resolve_venv_python("python-99", desk_dir, env={}, path_exists=existing.__contains__)
+    for bad_val in ("a\nb", "a\rb", "\n"):
+        with pytest.raises(ValueError, match="single-line"):
+            workspace_paths.detect_monorepo_root(desk_dir, env={"KARDENWORT_MONOREPO_ROOT": bad_val})
+        with pytest.raises(ValueError, match="single-line"):
+            workspace_paths.resolve_config_environment_path("kardenwort_workspace", bad_val, desk_dir)

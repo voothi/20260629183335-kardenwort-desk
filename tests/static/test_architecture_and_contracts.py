@@ -80,6 +80,7 @@ EXTRACTED_PURE_BOUNDARY_MODULES = (
     "kardenwort_progressive_completion",
     "kardenwort_extraction",
     "kardenwort_enrichment",
+    "kardenwort_workspace_paths",
 )
 PURE_DESK_LINGUISTIC_FUNCS = frozenset({
     "format_lemma_article_tooltip",
@@ -136,6 +137,7 @@ BOUNDED_EXTRACTED_MODULES = (
     "kardenwort_theme",
     "kardenwort_translation_validation",
     "kardenwort_unresolved_work",
+    "kardenwort_workspace_paths",
     "text_tokenizer",
 )
 GOVERNED_TOOLING_MODULES = (
@@ -1532,10 +1534,21 @@ def _has_url_userinfo(raw_val: str | None) -> bool:
     return bool(parsed.username or parsed.password)
 
 
-def _list_tracked_ini_files(repo_root: Path) -> list[str]:
+def _resolve_git_toplevel(repo_root: Path) -> Path:
+    proc = subprocess.run(
+        ["git", "rev-parse", "--show-toplevel"],
+        cwd=repo_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return Path(proc.stdout.strip()).resolve()
+
+
+def _list_tracked_ini_files(git_root: Path) -> list[str]:
     proc = subprocess.run(
         ["git", "ls-files", "*.ini", "*.ini.template"],
-        cwd=repo_root,
+        cwd=git_root,
         capture_output=True,
         text=True,
         check=True,
@@ -1588,13 +1601,15 @@ def test_config_template_and_runtime_default_parity(repo_root: Path, tmp_path: P
         because=f"Template mismatches (actual, expected): {mismatches}.",
         fix="Restore canonical defaults in config.ini.template.",
     )
-    tracked_ini_files = _list_tracked_ini_files(repo_root)
-    assert "config.ini.template" in tracked_ini_files and len(tracked_ini_files) >= 2, format_violation(
+    git_root = _resolve_git_toplevel(repo_root)
+    desk_tpl_rel = (repo_root / "config.ini.template").resolve().relative_to(git_root).as_posix()
+    tracked_ini_files = _list_tracked_ini_files(git_root)
+    assert desk_tpl_rel in tracked_ini_files and len(tracked_ini_files) >= 2, format_violation(
         rule="Static E0 secret scanner MUST enumerate tracked *.ini and *.ini.template files via git ls-files.",
-        because=f"Unexpected tracked INI list: {tracked_ini_files}.",
+        because=f"Unexpected tracked INI list under {git_root}: {tracked_ini_files}.",
         fix="Run tests inside the git repository with tracked INI files intact.",
     )
-    leaked_secrets = _scan_ini_files_for_secrets(repo_root, tracked_ini_files)
+    leaked_secrets = _scan_ini_files_for_secrets(git_root, tracked_ini_files)
     assert not leaked_secrets, format_violation(
         rule="ALL git-tracked *.ini and *.ini.template files MUST NOT contain plaintext credentials.",
         because=f"Non-empty secret key(s) detected in tracked INI file(s): {leaked_secrets}.",
@@ -4967,3 +4982,162 @@ def test_controller_startup_nonblocking_supervision_and_helper_bounds(
     )
     assert _scan_controller_startup_supervision_violations(ast.parse(clean_ctrl_src), label="clean") == []
     assert _scan_server_bind_getfqdn_violations(ast.parse(clean_bind_src), label="clean_bind") == []
+
+
+_FORBIDDEN_PUBLIC_DIR_SEGMENTS = frozenset({
+    ".codex",
+    ".agent",
+    ".claude",
+    ".gemini",
+    "wiki",
+    "openspec",
+    "roles",
+    "skills",
+    "acceptance",
+    ".venvs",
+})
+_FORBIDDEN_PUBLIC_FILENAMES = frozenset({
+    "agents.md",
+    "claude.md",
+    ".gitmodules",
+})
+_LEGACY_PRE_MONOREPO_DESK_CODEX_SKILLS = frozenset({
+    ".codex/skills/openspec-apply-change/SKILL.md",
+    ".codex/skills/openspec-archive-change/SKILL.md",
+    ".codex/skills/openspec-explore/SKILL.md",
+    ".codex/skills/openspec-note/SKILL.md",
+    ".codex/skills/openspec-propose/SKILL.md",
+})
+_HARDCODED_SIBLING_REPO_RE = re.compile(
+    r"(?:\.\.[\\/]+20\d{12}-[A-Za-z0-9_.-]+|"
+    r"20241223170748-kardenwort|"
+    r"20241122093311-deep-translator|"
+    r"20260209094544-deep-translator|"
+    r"20251206123938-intellifiller-ai-addon-for-anki)"
+)
+
+
+def _list_tracked_repo_files(git_root: Path) -> tuple[list[str], list[str]]:
+    proc = subprocess.run(
+        ["git", "ls-files", "--stage"],
+        cwd=git_root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    tracked_paths: list[str] = []
+    gitlink_paths: list[str] = []
+    for raw_line in proc.stdout.splitlines():
+        if "\t" not in raw_line:
+            continue
+        meta, rel = raw_line.split("\t", 1)
+        cleaned = rel.strip().replace("\\", "/")
+        if not cleaned:
+            continue
+        tracked_paths.append(cleaned)
+        if meta.split(" ", 1)[0] == "160000":
+            gitlink_paths.append(cleaned)
+    return tracked_paths, gitlink_paths
+
+
+def _find_tracked_ip_boundary_violations(
+    tracked_paths: Sequence[str],
+    *,
+    allowed_legacy_paths: frozenset[str] = frozenset(),
+) -> list[str]:
+    violations: list[str] = []
+    for raw in tracked_paths:
+        rel = raw.strip().replace("\\", "/")
+        if not rel or rel in allowed_legacy_paths:
+            continue
+        parts = [seg.lower() for seg in rel.split("/") if seg]
+        if not parts:
+            continue
+        if parts[-1] in _FORBIDDEN_PUBLIC_FILENAMES:
+            violations.append(f"{rel} (forbidden filename)")
+            continue
+        bad_dirs = [seg for seg in parts[:-1] if seg in _FORBIDDEN_PUBLIC_DIR_SEGMENTS]
+        if bad_dirs:
+            violations.append(f"{rel} (forbidden directory: {bad_dirs[0]})")
+    return violations
+
+
+def _find_sibling_repo_escapes(source_text: str, label: str) -> list[str]:
+    return [
+        f"{label}:{lineno}: {line.strip()[:120]}"
+        for lineno, line in enumerate(source_text.splitlines(), 1)
+        if _HARDCODED_SIBLING_REPO_RE.search(line)
+    ]
+
+
+def test_public_repo_ip_boundary_and_no_submodules(ast_cache: AstParseCache, repo_root: Path) -> None:
+    """Step 8 Task 1.3: Reject tracked AI Brain artifacts, .venvs, submodules, and governed sibling escapes."""
+    git_root = _resolve_git_toplevel(repo_root)
+    is_monorepo = git_root != repo_root.resolve() or (git_root / "apps" / "desk").is_dir()
+    allowed_legacy = frozenset() if is_monorepo else _LEGACY_PRE_MONOREPO_DESK_CODEX_SKILLS
+    tracked_paths, gitlink_paths = _list_tracked_repo_files(git_root)
+    assert len(tracked_paths) >= 10, format_violation(
+        rule="Static E0 IP-boundary guard MUST enumerate tracked repository files via git ls-files --stage.",
+        because=f"Unexpectedly small tracked file list ({len(tracked_paths)}) under {git_root}.",
+        fix="Run static verification inside a valid Git working tree.",
+    )
+    assert not gitlink_paths, format_violation(
+        rule="Public Kardenwort repositories MUST NOT use Git submodules (160000 gitlink entries).",
+        because=f"Detected tracked gitlink submodule entries: {gitlink_paths}.",
+        fix="Remove Git submodules and consolidate source trees directly via clean baseline import.",
+    )
+    ip_violations = _find_tracked_ip_boundary_violations(tracked_paths, allowed_legacy_paths=allowed_legacy)
+    assert not ip_violations, format_violation(
+        rule=(
+            "Public code git MUST NOT track AI Brain artifacts (**/.codex/**, **/.agent/**, **/.claude/**, "
+            "**/.gemini/**, **/AGENTS.md, **/CLAUDE.md, **/wiki/**, **/openspec/**, **/roles/**, **/skills/**, "
+            "**/acceptance/**), .venvs/**, or .gitmodules."
+        ),
+        because=f"Found {len(ip_violations)} forbidden tracked path(s) under {git_root}: {ip_violations[:20]}.",
+        fix=(
+            "Keep AI Brain files inside U:\\voothi.vault, exclude local bridges/venvs via .git/info/exclude, "
+            "and untrack forbidden paths from public code git."
+        ),
+    )
+
+    governed_escape_hits: list[str] = []
+    for mod_name in ("kardenwort_workspace_paths.py", "kardenwort_controller.py"):
+        governed_escape_hits.extend(_find_sibling_repo_escapes(ast_cache.source(repo_root / mod_name), mod_name))
+    assert not governed_escape_hits, format_violation(
+        rule="Governed workspace path helpers and controller sidecars MUST NOT hardcode sibling ../20* repo escapes.",
+        because=f"Found hardcoded sibling repo escape(s): {governed_escape_hits}.",
+        fix="Route component and sidecar paths through kardenwort_workspace_paths.py.",
+    )
+
+    # Synthetic negative controls (strict monorepo zero-exemption mode)
+    forbidden_samples = (
+        ".codex/skills/openspec-apply-change/SKILL.md",
+        "apps/desk/.codex/skills/openspec-apply-change/SKILL.md",
+        ".agent/workflows/opsx.md",
+        "apps/desk/.agent/rules.md",
+        ".claude/settings.json",
+        ".gemini/config.json",
+        "AGENTS.md",
+        "apps/desk/AGENTS.md",
+        "CLAUDE.md",
+        "wiki/index.md",
+        "docs/wiki/notes.md",
+        "openspec/config.yaml",
+        "apps/ahk-host/openspec/specs/sample.md",
+        "roles/developer.md",
+        "skills/custom/SKILL.md",
+        "acceptance/test_holdout.py",
+        ".venvs/desk-313/pyvenv.cfg",
+        ".gitmodules",
+    )
+    caught = _find_tracked_ip_boundary_violations(forbidden_samples, allowed_legacy_paths=frozenset())
+    assert len(caught) == len(forbidden_samples), f"Missed synthetic IP-boundary sample(s): {caught}"
+    clean_samples = (
+        "apps/desk/kardenwort_workspace_paths.py",
+        "packages/core-nlp/src/kardenwort/core/kardenwort.py",
+        "vendor/deep-translator/server/translate_server.py",
+        "vendor/deep-translator/lib/deep_translator/google.py",
+    )
+    assert _find_tracked_ip_boundary_violations(clean_samples, allowed_legacy_paths=frozenset()) == []
+    assert _find_sibling_repo_escapes("x = '../20241223170748-kardenwort'", "probe.py")
+    assert _find_sibling_repo_escapes("x = 'packages/core-nlp'", "probe.py") == []

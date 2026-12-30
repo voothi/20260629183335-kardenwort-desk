@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "reviewed_revision": "7189eca+20261228054456-repair2",
-  "total_collected": 1001,
+  "reviewed_revision": "f37af40+20261215225600-phase1",
+  "total_collected": 1004,
   "item_markers": {
     "tests/ahk/test_ahk_tray_hotkey_and_ipc.py::test_ahk_ipc_wm_copydata_buffers_across_failure_and_preserves_parser_boundaries": [
       "ahk"
@@ -1953,6 +1953,9 @@
     "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity": [
       "static"
     ],
+    "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules": [
+      "static"
+    ],
     "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports": [
       "static"
     ],
@@ -2682,6 +2685,12 @@
       "unit"
     ],
     "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards": [
+      "unit"
+    ],
+    "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs": [
       "unit"
     ],
     "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts": [
@@ -4236,6 +4245,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -4998,6 +5009,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -5201,6 +5213,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -5444,6 +5458,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -6024,6 +6039,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -6073,6 +6089,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -6278,6 +6295,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -7080,6 +7099,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -7842,6 +7862,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -8279,6 +8301,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -8482,6 +8505,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -9117,6 +9142,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -9320,6 +9346,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -10080,6 +10108,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -10283,6 +10312,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -10555,6 +10586,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -11172,6 +11204,7 @@
       "tests/static/test_architecture_and_contracts.py::test_node_js_lexer_ignores_literals_and_catches_real_cc_exceedance",
       "tests/static/test_architecture_and_contracts.py::test_owner_checklist_config_provenance_and_schema_alignments",
       "tests/static/test_architecture_and_contracts.py::test_phase1_quality_gate_unpinned_groups_and_inventory_parity",
+      "tests/static/test_architecture_and_contracts.py::test_public_repo_ip_boundary_and_no_submodules",
       "tests/static/test_architecture_and_contracts.py::test_pure_domain_and_core_modules_have_no_io_or_shell_imports",
       "tests/static/test_architecture_and_contracts.py::test_pure_linguistic_functions_in_desk_have_no_db_or_io_calls",
       "tests/static/test_architecture_and_contracts.py::test_remediated_controller_and_desk_functions_have_no_silent_except_pass",
@@ -11375,6 +11408,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",
@@ -12375,6 +12410,8 @@
       "tests/unit/test_contracts_and_config_invariants.py::test_theme_contract_validation_resolution_and_style_generation",
       "tests/unit/test_contracts_and_config_invariants.py::test_tsv_contracts_pure_identity_logical_stream_and_companion_matching",
       "tests/unit/test_contracts_and_config_invariants.py::test_ui_provider_chain_lookup_helpers_and_restore_projection",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_config_env_sidecars_and_fail_fast_guards",
+      "tests/unit/test_contracts_and_config_invariants.py::test_workspace_paths_monorepo_detection_components_and_venvs",
       "tests/unit/test_grammar_and_validation.py::test_audio_playback_engine_and_request_contracts",
       "tests/unit/test_grammar_and_validation.py::test_audio_wav_mp3_and_bounded_media_type_contracts",
       "tests/unit/test_grammar_and_validation.py::test_b64util_none_handling",

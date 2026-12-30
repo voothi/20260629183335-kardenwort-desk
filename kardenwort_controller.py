@@ -13,6 +13,7 @@ import sqlite3
 import kardenwort_desk as _desk_module
 import kardenwort_enrichment as _enrichment_core
 import kardenwort_secrets as _secrets_store
+from kardenwort_workspace_paths import resolve_sidecar_paths
 from kardenwort_db import (
     QueryExecutionError,
     QuerySecurityError,
@@ -1404,7 +1405,7 @@ class ProcessSupervisor:
 
     def _setup_service_definitions(self):
         desk_dir = Path(__file__).resolve().parent
-        workspace_parent = desk_dir.parent
+        sidecar_paths = resolve_sidecar_paths(desk_dir, self.resolved_paths)
 
         # 1. SpaCy Linguistic Server (Port 8081)
         spacy_url_str = _read_service_option(self.config, 'spacy_server_url')
@@ -1413,8 +1414,8 @@ class ProcessSupervisor:
         spacy_port = (parsed_spacy.port if parsed_spacy and parsed_spacy.port else 8081)
 
         spacy_python = self.resolved_paths.get('kardenwort_python', sys.executable)
-        kardenwort_ws = self.resolved_paths.get('kardenwort_workspace', workspace_parent / "20241223170748-kardenwort")
-        spacy_script = Path(kardenwort_ws) / "src" / "kardenwort" / "server" / "spacy_server.py"
+        kardenwort_ws = Path(sidecar_paths.kardenwort_workspace)
+        spacy_script = Path(sidecar_paths.spacy_script)
         if not spacy_script.exists():
             spacy_cmd = [str(spacy_python), "-m", "kardenwort.server.spacy_server", "--port", str(spacy_port)]
         else:
@@ -1428,7 +1429,7 @@ class ProcessSupervisor:
             name="spacy",
             port=spacy_port,
             launch_cmd=spacy_cmd,
-            cwd=Path(kardenwort_ws) if Path(kardenwort_ws).exists() else desk_dir,
+            cwd=kardenwort_ws if kardenwort_ws.exists() else desk_dir,
             health_path="/health",
             host=spacy_host
         )
@@ -1440,12 +1441,7 @@ class ProcessSupervisor:
         trans_port = (parsed_trans.port if parsed_trans and parsed_trans.port else 8082)
 
         trans_python = self.resolved_paths.get('deep_translator_python', sys.executable)
-        trans_ws = workspace_parent / "20241122093311-deep-translator"
-        trans_script = trans_ws / "translate_server.py"
-        if not trans_script.exists():
-            trans_fork = workspace_parent / "20260209094544-deep-translator" / "translate_server.py"
-            if trans_fork.exists():
-                trans_script = trans_fork
+        trans_script = Path(sidecar_paths.translation_script)
 
         trans_cmd = [str(trans_python), str(trans_script), "--port", str(trans_port)]
         trans_cmd.extend(_build_translation_sidecar_args(self.config))
@@ -1469,14 +1465,7 @@ class ProcessSupervisor:
             or self.resolved_paths.get('kardenwort_python')
             or sys.executable
         )
-        intelli_script = self.resolved_paths.get('intellifiller_headless')
-        if not intelli_script or not Path(intelli_script).exists():
-            intelli_ws = workspace_parent / "20251206123938-intellifiller-ai-addon-for-anki"
-            intelli_script = intelli_ws / "IntelliFiller" / "headless_entrypoint.py"
-            if not intelli_script.exists():
-                intelli_script = intelli_ws / "headless_entrypoint.py"
-        else:
-            intelli_script = Path(intelli_script)
+        intelli_script = Path(sidecar_paths.intellifiller_script)
 
         intelli_cmd = [str(intelli_python), str(intelli_script), "--serve", "--port", str(intelli_port)]
         self.services["intellifiller"] = SidecarService(

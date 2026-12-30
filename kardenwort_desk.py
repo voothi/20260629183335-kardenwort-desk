@@ -52,6 +52,10 @@ from typing import Callable, Optional, Any, Union, List, FrozenSet, Mapping, Seq
 from enum import Enum, auto
 
 from kardenwort_secrets import collect_redaction_secrets, resolve_secret
+from kardenwort_workspace_paths import (
+    resolve_config_environment_path,
+    resolve_kardenwort_workspace,
+)
 import kardenwort_bundle_contracts as bundle_contracts
 import kardenwort_export_publication as export_publication
 import kardenwort_overview_membership as overview_membership
@@ -1090,7 +1094,11 @@ def tokenize_text_with_fallback(
 
     # Fallback to CLI subprocess
     python_exe = resolved_paths.get('kardenwort_python', sys.executable)
-    kardenwort_ws = resolved_paths.get('kardenwort_workspace', Path('.'))
+    kardenwort_ws = resolve_kardenwort_workspace(
+        resolved_paths,
+        Path(__file__).resolve().parent,
+        fallback_dir=Path('.'),
+    )
 
     cmd = [
         str(python_exe),
@@ -2399,11 +2407,8 @@ def load_config(config_path=None):
                 if key in optional_env_keys:
                     continue
                 raise ConfigError(f"Path configured for '{key}' cannot be empty.")
-            if not Path(raw_val).is_absolute():
-                resolved_path = (base_dir / raw_val).resolve()
-            else:
-                resolved_path = Path(raw_val).resolve()
-            resolved_paths[key] = resolved_path
+            resolved_candidate = resolve_config_environment_path(key, raw_val, base_dir)
+            resolved_paths[key] = Path(resolved_candidate).resolve()
 
     # Check each resolved path exists
     for key, path in resolved_paths.items():
