@@ -1,6 +1,10 @@
 {
 	"folders": [
 		{
+			"name": "kardenwort-purple",
+			"desc": "(MONOREPO)",
+			"path": "U:/voothi/20261220134408-kardenwort-purple"
+		},		{
 			"name": "kardenwort-desk",
 			"desc": "(Main) (Backend) (TSV) (Desk)",
 			"path": "U:/voothi/20260629183335-kardenwort-desk"
